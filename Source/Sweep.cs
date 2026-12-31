@@ -51,14 +51,14 @@ internal sealed class HotHistory {
         if(events.Count>=MaxEvents)events.Remove(events.OrderBy(x=>x.Value).First().Key);
         events.Add(stamp,now);e.Changed=now;
     }
-    static bool Candidate(Kind type){
-        return type!=Kind.Voice&&type!=Kind.Draw&&type!=Kind.Chain;
+    static bool Candidate(Kind type,bool words){
+        return Rules.Ordinary(type)||words&&type==Kind.Secret;
     }
-    internal void Observe(IEnumerable<Surface> pages,long now){
+    internal void Observe(IEnumerable<Surface> pages,long now,bool words=true){
         foreach(var p in pages){
             if(!p.Elements.Any(n=>n.Text.Contains("红包")))continue;
             if(p.Recent)foreach(var r in Rules.Previews(p)){
-                if(r.Recalled||!Candidate(r.Type))continue;
+                if(r.Recalled||!Candidate(r.Type,words))continue;
                 var text=r.Row.All().Where(n=>n.Role=="Text"&&n.Text.Length>0).Skip(1)
                     .Select(n=>System.Text.RegularExpressions.Regex.Replace(n.Text,@"\[\d+\+?条\]","").Trim())
                     .Where(s=>s.Length>0&&!System.Text.RegularExpressions.Regex.IsMatch(s,@"^\d+\+?$"));
@@ -68,7 +68,7 @@ internal sealed class HotHistory {
             string topic=ChatGuard.Topic(p);
             if(topic.Length==0)continue;
             foreach(var c in Rules.Cards(p)){
-                if(c.Done||c.Mobile||c.Own||c.Blocked||!Candidate(c.Type))continue;
+                if(c.Done||c.Mobile||c.Own||c.Blocked||!Candidate(c.Type,words))continue;
                 // UIA runtime IDs can change on every re-render. Use a stable
                 // message ID when available and otherwise err on undercounting.
                 var msg=c.Box.Parents().FirstOrDefault(n=>n.Has("message"));
@@ -390,6 +390,17 @@ internal static class Folders {
         return matches.Count==1?matches[0]:null;
     }
     internal static string Stamp(Node n){return Rules.ShortKey(String.Join("|",n.All().Where(x=>x.Role=="Text").Select(x=>x.Text)));}
+    // Identity only. This is also used while a packet is busy, when a
+    // navigation action would not be allowed. Pick rechecks all permissions.
+    internal static Node Back(Surface p){
+        var back=p.Elements.Where(n=>n.Live&&n.Has("list-back")).Take(2).ToArray();
+        if(back.Length!=1)return null;
+        var b=back[0];
+        if(!b.Clickable||b.Role!="Group"||String.IsNullOrEmpty(b.Runtime)||Title(b)!="返回"||
+           b.Parents().Any(x=>x.Has("message")||x.Has("recent-contact-item")||x.Has("chat-msg-area")||x.Has("lucky-money"))||
+           b.All().Any(x=>x.Role=="Hyperlink"||x.Role=="Edit"))return null;
+        return b;
+    }
     internal static Node Pick(Surface p,FolderAction kind,string name){
         if(p.Permit==null||!p.Permit.MainPriority||p.Permit.InQQ||p.Permit.YieldInput||!p.Silent||
             p.Elements.Any(Rules.IsClose)||p.Chat&&ChatGuard.HasContent(p))return null;
@@ -397,17 +408,12 @@ internal static class Folders {
             var header=Header(p);
             return header!=null&&Stamp(header)==name?header:null;
         }
-        if(kind==FolderAction.Back){
-            if(!Inside(p))return null;
-            var back=p.Elements.Where(n=>n.Live&&n.Clickable&&n.Has("list-back")&&n.Role=="Group"&&
-                Title(n)=="返回"&&!n.Parents().Any(x=>x.Has("message")||x.Has("recent-contact-item")||x.Has("chat-msg-area"))).Take(2).ToList();
-            return back.Count==1?back[0]:null;
-        }
+        if(kind==FolderAction.Back)return Inside(p)?Back(p):null;
         if(Inside(p)||p.Chat||ChatGuard.Topic(p)!=""||p.Selected!=""||name.Length==0||Label(name))return null;
         var exact=p.Rows.Where(n=>Title(n)==name&&n.Clickable&&n.Parents().Any(t=>t.Has("recent-contact-list"))).Take(2).ToList();
         return exact.Count==1?exact[0]:null;
     }
-    internal static bool Invoke(Surface p,FolderAction action,string key,Func<bool> abort){
+    internal static bool Invoke(Surface p,FolderAction action,string key,Func<bool> abort,string manualPage=null,WindowFlows flows=null){
         var target=Pick(p,action,key);
         if(target==null||abort()||!Win.CanRead(p)||p.Permit.BlockedNow(p))return false;
         try{
@@ -417,12 +423,60 @@ internal static class Folders {
             if(!Win.CanUse(q)||p.Selected!=q.Selected||ChatGuard.Topic(p)!=ChatGuard.Topic(q))return false;
             var pane=ListScroll.Pane(q);
             if(!ListScroll.ActiveList(q,pane)||ListScroll.PointerBusy(q,pane))return false;
+            if(manualPage!=null&&(action!=FolderAction.Back||manualPage!=FolderReturn.Identity(q)))return false;
             var item=Pick(q,action,key);
             if(item==null||item.Runtime.Length==0||!DesktopActions.Same(item,target)||abort())return false;
-            if(action==FolderAction.Enter&&Rules.Previews(q).Any(r=>!r.Row.Has("recent-contact-item--selected")&&r.Type!=Kind.Voice))return false;
+            if(action==FolderAction.Enter&&(flows==null||Rules.Previews(q).Any(flows.BeforeFolder)))return false;
             if(q.Permit.BlockedNow(q))return false;
             return TrayAction.Execute(q,item,()=>abort()||q.Permit.BlockedNow(q),delegate{});
         }catch{return false;}
+    }
+}
+
+// A user's request is for one specific, continuously observed tray sublist.
+// There is deliberately no persistent permission and no retry queue. Never
+// surface the target window, its title or any conversation data in the token.
+internal sealed class FolderReturn {
+    string page,token;
+    long last;
+    int epoch;
+    bool seen;
+    internal static bool Enabled(Options c){
+        return c.Sweep&&c.Folders&&c.Priority&&c.Quiet&&c.Follow&&c.Protect&&!c.ObserveOnly&&!c.Stopped();
+    }
+    internal static string Identity(Surface p){
+        if(p==null||!p.Tray||p.Pid<=0||p.H==IntPtr.Zero||p.Permit==null||
+           p.Permit.Target!=p.H||p.Permit.ProcessId!=p.Pid||p.Permit.Front==IntPtr.Zero||
+           p.Permit.Front==p.H||p.Permit.Detached||p.Permit.InQQ||p.Permit.YieldInput||
+           !p.Permit.MainPriority||!Folders.CleanSublist(p)||ChatGuard.Editing(p))return null;
+        var back=Folders.Pick(p,FolderAction.Back,"");
+        if(back==null||back.R.IsEmpty)return null;
+        var list=ListScroll.Pane(p);
+        return String.Join("\n",p.Pid.ToString(),p.H.ToInt64().ToString(),list.Runtime,
+            back.Runtime,back.R.ToString(),p.Selected,ChatGuard.Topic(p));
+    }
+    internal void Clear(){page=token=null;seen=false;}
+    internal string Begin(Options c,Totals t,long now){
+        t.FolderReturnKey=null;
+        string request=Interlocked.Exchange(ref c.FolderReturnRequest,null);
+        int current=Volatile.Read(ref c.FolderEpoch);
+        if(!seen||now<last||now-last>1200||epoch!=current||!Enabled(c))Clear();
+        epoch=current;last=now;seen=false;
+        return request;
+    }
+    internal bool Current(Options c){return Enabled(c)&&epoch==Volatile.Read(ref c.FolderEpoch);}
+    internal bool Check(string id,string request,Totals t){
+        if(id==null){Clear();return false;}
+        seen=true;
+        if(id!=page){page=id;token=null;return false;}
+        // Never act on the first frame, a changed page, or an old button.
+        if(request!=null){
+            bool allowed=token!=null&&token==request;
+            Clear();return allowed;
+        }
+        if(token==null)token=Guid.NewGuid().ToString("N");
+        t.FolderReturnKey=token;
+        return false;
     }
 }
 
@@ -432,7 +486,7 @@ internal sealed class FolderVisit {
     long until,lastEntry=-60000,lastCheck=-60000;
     string anchor="",topic="",lastStamp="",ownedPane="",ownedBack="";
     long missingSince=-1;
-    bool visitReported,returnReported,nearHead;
+    bool visitReported,returnReported;
     int lastRound=-1;
     double at;
     internal readonly PagePlan Inner=new PagePlan();
@@ -454,20 +508,52 @@ internal sealed class FolderVisit {
             anchor=key;at=pos;
         }
     }
-    internal bool TryEnter(Surface p,long now,int round,bool beginning,double pos,Func<bool> abort){
+    internal bool TryEnter(Surface p,long now,int round,bool beginning,double pos,WindowFlows flows,Func<bool> abort){
         if(Active||now-lastEntry<2400||p.Permit.InQQ||p.Chat&&(anchor==""||ChatGuard.Key(anchor)!=ChatGuard.Topic(p))||
            p.Chat&&ChatGuard.HasContent(p)||Folders.Inside(p))return false;
         var item=Folders.Header(p);if(item==null)return false;
         var stamp=Folders.Stamp(item);
-        if(pos<.4)nearHead=true;
+        bool nearHead=pos<.4;
         if(lastStamp==stamp){
             if(now-lastCheck<12000)return false;
             if(now-lastCheck<30000&&(round==lastRound||nearHead&&!beginning))return false;
         }
         lastEntry=now;
-        if(!Folders.Invoke(p,FolderAction.Enter,stamp,abort))return false;
+        if(!Folders.Invoke(p,FolderAction.Enter,stamp,abort,flows:flows))return false;
         lastStamp=stamp;lastCheck=now;lastRound=round;
         state=Mode.Opening;until=now+2000;return true;
+    }
+    internal void HoldEntry(long now){lastEntry=now;}
+    // Track the sublist on every complete scan, even when a packet or its
+    // result owns the next action. Looking at identities never invokes Back.
+    internal void Track(Surface p,long now,Action<string> log){
+        if(state==Mode.Opening){
+            if(now>=until){Cancel();return;}
+            if(!Folders.CleanSublist(p))return;
+            var back=Folders.Back(p);
+            if(back==null)return;
+            ownedPane=ListScroll.Pane(p).Runtime;ownedBack=back.Runtime;
+            if(!visitReported){log("已进入群助手，正在检查折叠会话。");visitReported=true;}
+            state=Mode.Checking;Inner.Reset();until=now+7000;
+            return;
+        }
+        if(state!=Mode.Checking)return;
+        var sameBack=Folders.Back(p);
+        var pane=ListScroll.Pane(p);
+        if(sameBack==null||sameBack.Runtime!=ownedBack||pane!=null&&pane.Runtime!=ownedPane||
+           missingSince>=0&&now-missingSince>350){Cancel();return;}
+        if(!Folders.CleanSublist(p)){
+            if(missingSince<0)missingSince=now;
+            if(now>=until)Cancel();
+            return;
+        }
+        missingSince=-1;
+    }
+    internal bool Expired(long now){return state==Mode.Checking&&missingSince<0&&now>=until;}
+    internal void Leave(Surface p,long now,Func<bool> abort,Action<string> log){
+        if(Folders.Invoke(p,FolderAction.Back,"",abort)){
+            state=Mode.Leaving;until=now+1800;
+        }else if(now>=until){Cancel();log("群助手返回控件已变化，已停止自动返回。");}
     }
     // A user-opened sublist is never auto-closed. Only an assistant-owned
     // folder can be left, and only a uniquely verified previous row restored.
@@ -475,36 +561,13 @@ internal sealed class FolderVisit {
        Func<bool> abort,Action<string> log){
         bool inside=Folders.Inside(p);
         if(state==Mode.Idle)return false;
-        if(state==Mode.Opening){
-            t.RangeState="等待群助手列表";
-            if(now>=until){Cancel();return true;}
-            if(!inside||!Folders.CleanSublist(p))return true;
-            var back=Folders.Pick(p,FolderAction.Back,"");
-            if(back==null||back.Runtime.Length==0)return true;
-            ownedPane=pane.Runtime;ownedBack=back.Runtime;
-            if(!visitReported){log("已进入群助手，正在检查折叠会话。");visitReported=true;}
-            state=Mode.Checking;Inner.Reset();until=now+7000;
-        }
+        if(state==Mode.Opening){t.RangeState="等待群助手列表";return true;}
         if(state==Mode.Checking){
-            // A title may briefly disappear while QQ recycles its rows.
-            // Never inherit a different list or back button after that gap.
-            if(pane.Runtime!=ownedPane||!p.Elements.Any(n=>n.Live&&n.Has("list-back")&&n.Runtime==ownedBack)||
-               p.Elements.Count(n=>n.Live&&n.Has("list-back"))!=1){
-                Cancel();return true;
-            }
-            if(!inside||!Folders.CleanSublist(p)){
-                if(missingSince<0)missingSince=now;
-                if(now-missingSince>350||now>=until)Cancel();
-                t.RangeState="等待群助手刷新";return true;
-            }
-            if(missingSince>=0&&now-missingSince>350){Cancel();return true;}
-            missingSince=-1;
+            if(missingSince>=0){t.RangeState="等待群助手刷新";return true;}
             t.RangeState="检查群助手";
             var next=Inner.Next(pos,view,now,VisitCounts.Signature(p),false);
             if(Inner.Done||now>=until){
-                if(Folders.Invoke(p,FolderAction.Back,"",abort)){
-                    state=Mode.Leaving;until=now+1800;
-                }else if(now>=until){Cancel();log("群助手返回控件已变化，已停止自动返回。");}
+                Leave(p,now,abort,log);
                 return true;
             }
             if(next>=0){
@@ -559,6 +622,7 @@ internal sealed class RangeScan {
     readonly VisitCounts counts=new VisitCounts();
     readonly PagePlan outer=new PagePlan();
     readonly FolderVisit folder=new FolderVisit();
+    readonly FolderReturn manual=new FolderReturn();
     long pause,warning=-20000,lastList;
     bool lastAuto,ourScroll;
     string completedMode="";
@@ -572,10 +636,27 @@ internal sealed class RangeScan {
            !p.Permit.YieldInput&&!p.Permit.Detached&&(options.SweepVisible||!p.Permit.InQQ);
     }
     void Clear(){
-        bar.Clear();outer.Reset();folder.Cancel();counts.Restart();ourScroll=false;
+        bar.Clear();outer.Reset();folder.Cancel();counts.Restart();ourScroll=false;manual.Clear();
+    }
+    internal void CancelReturn(Totals t){
+        Interlocked.Exchange(ref cfg.FolderReturnRequest,null);t.FolderReturnKey=null;manual.Clear();
+    }
+    void OfferReturn(Surface p,string request,Totals t,long now){
+        t.RangeState="群助手归属不明，请在 QQ 点返回后继续";
+        if(!manual.Current(cfg)||!Allowed(cfg,p)||t.ReceiptKey!=null)return;
+        var id=FolderReturn.Identity(p);
+        if(id==null||!ListScroll.ActiveList(p,ListScroll.Pane(p)))return;
+        t.RangeState="停在群助手，可手动返回主列表";
+        if(!manual.Check(id,request,t))return;
+        bool sent=Folders.Invoke(p,FolderAction.Back,"",()=>!manual.Current(cfg)||!Win.CanRead(p),id);
+        Clear();folder.HoldEntry(now);
+        t.RangeState=sent?"等待 QQ 返回主列表":"群助手页面有变化，已取消返回";
+        log(sent?"已按你的指令请求返回主列表，不重复点击。":"当前页面无法核对，未重复请求返回。");
+        pause=now+(sent?300:750);
     }
     internal void Scan(List<Surface> pages,WindowFlows flows,long now){
         var t=flows.T;t.Wide=cfg.Priority;
+        var request=manual.Begin(cfg,t,now);
         if(!t.Wide)return;
         var lists=pages.Where(x=>x.Permit!=null&&x.Permit.MainPriority).ToArray();
         if(lists.Length!=1){
@@ -590,7 +671,7 @@ internal sealed class RangeScan {
         }
         // User takeover invalidates folder ownership before any busy/pause
         // early return. Yielding must never trigger the normal auto-return.
-        if(folder.Active&&(p.Permit.InQQ||p.Permit.YieldInput))Clear();
+        if(folder.Active&&(p.Permit.InQQ||p.Permit.YieldInput||!cfg.Folders))Clear();
         if(p.Permit.YieldInput){
             t.RangeState="正在使用 QQ，暂停翻页";return;
         }
@@ -603,10 +684,11 @@ internal sealed class RangeScan {
             lastAuto=false;t.RangeState="翻页关闭";return;
         }
         lastAuto=true;
+        if(folder.Active)folder.Track(p,now,log);
         if(flows.Busy(p)||p.Elements.Any(Rules.IsClose)){t.RangeState="红包处理中，暂停翻页";pause=now+80;return;}
         if(now<pause)return;
         if(switching){t.RangeState="等待会话列表切换";bar.Clear();return;}
-        if(inner&&!folder.Active){t.RangeState="群助手归属不明，请在 QQ 点返回后继续";return;}
+        if(inner&&!folder.Active){OfferReturn(p,request,t,now);return;}
         // Re-entering QQ gives the user the list at its current position.
         // Never perform a final scroll-to-top after permission was revoked.
         if(!Allowed(cfg,p)){
@@ -620,18 +702,24 @@ internal sealed class RangeScan {
             t.RangeState="正在使用列表，暂停翻页";pause=now+420;return;
         }
         try{
+            Func<bool> stop=()=>!Allowed(cfg,p)||!Win.CanRead(p);
+            // An unscrollable child view must not keep a verified visit open
+            // forever. The same live Back checks apply even at the time limit.
+            if(folder.Expired(now)){
+                folder.Leave(p,now,()=>stop()||!cfg.Folders,log);
+                t.RangeState="结束群助手巡检";bar.Clear();return;
+            }
             double pos,view;
             if(!bar.Read(p,list,out pos,out view)){
                 if(folder.Active){t.RangeState="等待群助手切页";bar.Clear();pause=now+80;return;}
                 if(now-warning>20000){log("QQ 暂未提供可用的会话栏滚动控件，继续检查当前页。");warning=now;}
                 t.RangeState="等待 QQ 滚动控件";pause=now+550;return;
             }
-            Func<bool> stop=()=>!Allowed(cfg,p)||!Win.CanRead(p);
             if(view<99.95&&!ListScroll.Filled(p,list)){
                 t.RangeState="等待会话行加载";return;
             }
             if(folder.Active){
-                if(folder.Continue(p,list,pos,view,now,t,bar,stop,log)){
+                if(folder.Continue(p,list,pos,view,now,t,bar,()=>stop()||!cfg.Folders,log)){
                     if(!folder.Active){
                         if(inner||!outer.AfterFolder(pos,view,now)){outer.Reset();counts.Restart();}
                         bar.Clear();
@@ -641,7 +729,7 @@ internal sealed class RangeScan {
             }
             if(cfg.Folders&&!p.Permit.InQQ&&!inner){
                 folder.Remember(p,pos);
-                if(folder.TryEnter(p,now,t.Rounds,!outer.Begun,pos,()=>stop()||!cfg.Folders)){
+                if(folder.TryEnter(p,now,t.Rounds,!outer.Begun,pos,flows,()=>stop()||!cfg.Folders)){
                     bar.Clear();t.RangeState="进入群助手";return;
                 }
             }

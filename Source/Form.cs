@@ -12,7 +12,7 @@ using System.Windows.Forms;
 [assembly: System.Reflection.AssemblyTitle("红包助手 · 原生电脑版 QQ")]
 [assembly: System.Reflection.AssemblyProduct("QQNative · 本地窗口助手（非官方）")]
 [assembly: System.Reflection.AssemblyDescription("仅操作原生 QQ 窗口中的红包控件，默认停止。")]
-[assembly: System.Reflection.AssemblyVersion("1.5.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.5.1.0")]
 
 namespace QQNative {
 internal class Dashboard:Form {
@@ -20,7 +20,10 @@ internal class Dashboard:Form {
        Gray=Color.FromArgb(82,94,109), Green=Color.FromArgb(0,108,87), Red=Color.FromArgb(190,53,40),
        Blue=Color.FromArgb(29,72,125), Ice=Color.FromArgb(227,235,244), Clay=Color.FromArgb(253,234,226);
     readonly Button start=new Button(),observe=new Button(),stop=new Button(),dismissReceipt=new Button();
-    string receiptKey;
+    readonly Button returnToList=new Button();
+    readonly Label folderHint=new Label();
+    readonly Stopwatch manualDelay=new Stopwatch();
+    string receiptKey,folderKey,usedFolderKey;
     readonly CheckBox follow=new CheckBox(),words=new CheckBox(),play=new CheckBox(),skipFirst=new CheckBox(),quiet=new CheckBox(),protect=new CheckBox(),priority=new CheckBox();
     readonly NotifyIcon tray=new NotifyIcon();
     readonly ContextMenuStrip trayMenu=new ContextMenuStrip();
@@ -45,7 +48,7 @@ internal class Dashboard:Form {
     internal Dashboard(bool startInTray=false){
         SuspendLayout();
         startHidden=startInTray;
-        Text="红包助手 1.5.0  ·  原生电脑版 QQ";
+        Text="红包助手 1.5.1  ·  原生电脑版 QQ";
         StartPosition=FormStartPosition.CenterScreen;BackColor=Paper;ForeColor=Ink;
         Font=new Font("Microsoft YaHei UI",10f);
         AutoScaleMode=AutoScaleMode.None;
@@ -152,6 +155,24 @@ internal class Dashboard:Form {
             b.CheckedChanged+=delegate{DescribeSweep(true);};
         }
         Set(rangeHint,sweepBox,13,32,684,31,9,false);rangeHint.ForeColor=Green;
+        // Keep the two manual actions in separate, fixed positions. A new
+        // receipt must never put another button under the user's pointer.
+        Set(folderHint,sweepBox,13,33,543,31,9,true);folderHint.ForeColor=Green;
+        folderHint.Text="托盘中的 QQ 停在群助手。点击右侧按钮可恢复主列表巡检。";
+        MakeButton(returnToList,"返回主列表",567,36,126,27,Green,Color.White,sweepBox);
+        returnToList.Anchor=AnchorStyles.Top|AnchorStyles.Right;
+        returnToList.AccessibleDescription="仅在托盘中的 QQ 群助手里返回主列表，不发送消息。";
+        tips.SetToolTip(returnToList,returnToList.AccessibleDescription);
+        string pressedFolder=null;
+        returnToList.MouseDown+=delegate{pressedFolder=folderKey;};
+        returnToList.Click+=delegate(object sender,EventArgs e){
+            if(!CanReturn||folderKey==null||folderKey==usedFolderKey||
+                (e is MouseEventArgs&&pressedFolder!=folderKey))return;
+            usedFolderKey=folderKey;
+            manualDelay.Restart();SetManualActions(null,null);
+            observer.RequestFolderReturn(usedFolderKey);
+            Append("已请求返回主列表，等待核对 QQ 托盘中的群助手。");
+        };
         MakeButton(start,"开始自动抢",26,532,162,46,Red,Color.White);
         MakeButton(observe,"只观察",200,532,121,46,Ice,Blue);
         MakeButton(stop,"停止",333,532,111,46,Color.FromArgb(229,230,230),Ink);
@@ -160,11 +181,13 @@ internal class Dashboard:Form {
         hotkey.Text="启动后可按 Ctrl + Alt + F8 停止";
         MakeButton(dismissReceipt,"收起已到账弹窗并继续",456,532,278,46,Ice,Blue);
         dismissReceipt.Anchor=AnchorStyles.Top|AnchorStyles.Right;
-        dismissReceipt.Visible=false;
-        dismissReceipt.Click+=delegate{
-            if(observer==null||observeRun||receiptKey==null)return;
-            observer.RequestReceiptDismissal(receiptKey);
-            receiptKey=null;dismissReceipt.Visible=false;hotkey.Visible=true;
+        string pressedReceipt=null;
+        dismissReceipt.MouseDown+=delegate{pressedReceipt=receiptKey;};
+        dismissReceipt.Click+=delegate(object sender,EventArgs e){
+            if(!CanRequest||receiptKey==null||(e is MouseEventArgs&&pressedReceipt!=receiptKey))return;
+            string key=receiptKey;
+            manualDelay.Restart();SetManualActions(null,null);
+            observer.RequestReceiptDismissal(key);
         };
         Caption(this,"本次记录",25,586,128,37,11,Ink,true);
         Set(version,this,167,587,567,35,9,false);
@@ -190,6 +213,7 @@ internal class Dashboard:Form {
             if(priority.Checked&&wide.Checked)prompt+="\r\n\r\n"+(always.Checked&&inputMode.SelectedIndex!=2?"全列表巡检会翻动前台、后台和托盘的 QQ 会话列表，暂缓切群时也会暂停翻页。":"全列表巡检会在 QQ 后台或收进托盘时翻动会话列表。")+
                 (nested.Checked?"巡检群助手可能清除未读角标或改变当前聊天。":"");
             if(words.Checked||play.Checked)prompt+="\r\n\r\n已启用"+(words.Checked?"文字口令":"")+(words.Checked&&play.Checked?"和":"")+(play.Checked?"画图、接龙":"")+"。可能以你的身份向其他人发送内容，题目由发红包的人指定。";
+            else prompt+="\r\n\r\n文字口令、画图和接龙均已关闭，助手会跳过这些需要发消息的红包。";
             prompt+="\r\n\r\n是否按以上设置启动？";
             if(MessageBox.Show(this,prompt,"启动自动领取",MessageBoxButtons.YesNo,MessageBoxIcon.Warning,MessageBoxDefaultButton.Button2)==DialogResult.Yes)Begin(false);
         };
@@ -300,6 +324,7 @@ internal class Dashboard:Form {
             always.Checked?"也翻动 QQ 前台列表。暂缓切群时暂停翻页。":"自动检查后台和托盘，使用 QQ 时暂停翻页。";
         if(nested.Enabled&&nested.Checked)note+=" 群助手仅在后台检查，可能清掉角标。";
         rangeHint.Text=note;
+        if(change)SetManualActions(receiptKey,null);
         if(change&&observer!=null&&!observeRun){
             observer.SetSweep(wide.Enabled&&wide.Checked,always.Checked,nested.Checked);
             Append(note);
@@ -337,10 +362,10 @@ internal class Dashboard:Form {
     void Choice(CheckBox b,string s,int x,int y,bool initial) {
         b.Text=s;b.Cursor=Cursors.Hand;b.Checked=initial;b.SetBounds(x,y,340,34);page.Controls.Add(b);
     }
-    void MakeButton(Button b,string s,int x,int y,int w,int h,Color bg,Color fg) {
+    void MakeButton(Button b,string s,int x,int y,int w,int h,Color bg,Color fg,Control host=null) {
         b.Text=s;b.SetBounds(x,y,w,h);b.BackColor=bg;b.ForeColor=fg;b.FlatStyle=FlatStyle.Flat;
         b.FlatAppearance.BorderSize=0;b.Cursor=Cursors.Hand;
-        b.Font=new Font(Font.FontFamily,10F,FontStyle.Bold);page.Controls.Add(b);
+        b.Font=new Font(Font.FontFamily,10F,FontStyle.Bold);(host??page).Controls.Add(b);
         b.EnabledChanged+=delegate{b.BackColor=b.Enabled?bg:Color.FromArgb(231,233,234);b.ForeColor=b.Enabled?fg:Gray;};
     }
     void PaintLog(object sender, DrawItemEventArgs e) {
@@ -357,9 +382,23 @@ internal class Dashboard:Form {
         if(history.Items.Count>100){history.Items.RemoveAt(0);local.Dequeue();}
         history.TopIndex=Math.Max(0,history.Items.Count-history.ClientSize.Height/Math.Max(1,history.ItemHeight));
     }
+    bool CanRequest {
+        get{return !closing&&observer!=null&&!observeRun&&stop.Enabled&&
+            (!manualDelay.IsRunning||manualDelay.ElapsedMilliseconds>=Math.Max(700,SystemInformation.DoubleClickTime+100));}
+    }
+    bool CanReturn {
+        get{return CanRequest&&receiptKey==null&&wide.Enabled&&wide.Checked&&nested.Enabled&&nested.Checked;}
+    }
+    void SetManualActions(string receipt,string folder){
+        receiptKey=CanRequest?receipt:null;
+        folderKey=CanReturn&&!String.IsNullOrEmpty(folder)&&folder!=usedFolderKey?folder:null;
+        dismissReceipt.Visible=receiptKey!=null;hotkey.Visible=receiptKey==null;
+        returnToList.Visible=folderHint.Visible=folderKey!=null;
+        rangeHint.Visible=folderKey==null;
+    }
     void Switch(bool active,bool dry){
         observeRun=active&&dry;
-        receiptKey=null;dismissReceipt.Visible=false;hotkey.Visible=true;
+        usedFolderKey=null;SetManualActions(null,null);
         quiet.Enabled=follow.Enabled=words.Enabled=skipFirst.Enabled=start.Enabled=observe.Enabled=!active;
         play.Enabled=!active&&!quiet.Checked;
         protect.Enabled=!active&&quiet.Checked;
@@ -378,8 +417,7 @@ internal class Dashboard:Form {
     }
     internal void UpdateState(Totals t) {
         ShowMeasures(t);
-        receiptKey=observer!=null&&!observeRun?t.ReceiptKey:null;
-        dismissReceipt.Visible=receiptKey!=null;hotkey.Visible=receiptKey==null;
+        SetManualActions(t.ReceiptKey,t.Wide?t.FolderReturnKey:null);
         int[] values={t.Cards,t.Visited,t.Attempts,t.Confirmed,t.Skipped};
         for(int i=0;i<figures.Length;i++)figures[i].Text=values[i].ToString();
         status.Text=t.Status;
@@ -394,6 +432,7 @@ internal class Dashboard:Form {
                 String.Format("上轮 {0} 条   ·   用时 {1:0.0} 秒   ·   预览变化 {2} 次   ·   扫描 {3} ms",t.LastSize,t.LastSpan/1000.0,t.Updates,t.ScanMs);
         }
         if(receiptKey!=null)status.Text="QQ 有已到账的结果弹窗   ·   可收起后继续巡检";
+        if(observer!=null&&!stop.Enabled)status.Text="正在停止…";
         string tip="红包助手 · "+lamp.Text+" · "+t.Status;
         tip=tip.Substring(0,Math.Min(62,tip.Length));
         if(tray.Text!=tip)tray.Text=tip;
@@ -426,7 +465,12 @@ internal class Dashboard:Form {
         worker.Start();
     }
     void Unregister(){if(registered){Win.UnregisterHotKey(Handle,47);registered=false;}}
-    internal void Halt(){if(observer!=null){observer.Stop();stop.Enabled=false;status.Text="正在停止…";}}
+    internal void Halt(){
+        if(observer==null||!stop.Enabled)return;
+        stop.Enabled=trayStop.Enabled=false;
+        SetManualActions(null,null);
+        observer.Stop();status.Text="正在停止…";
+    }
     protected override void WndProc(ref Message m){
         if(m.Msg==0x0312 && m.WParam.ToInt32()==47)Halt();
         base.WndProc(ref m);

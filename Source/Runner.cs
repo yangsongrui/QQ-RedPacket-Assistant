@@ -12,6 +12,8 @@ internal sealed class Options {
     internal bool Follow=true;
     internal volatile bool Sweep,SweepVisible,Folders;
     internal string DismissRequest;
+    internal string FolderReturnRequest;
+    internal int FolderEpoch;
     internal Func<bool> Stopped=delegate {return false;};
 }
 internal sealed class Totals {
@@ -59,6 +61,7 @@ internal sealed class Totals {
     internal int Seen,SeenMuted,Pages,Rounds,LastSpan,LastSize,LastMuted,SeenFolders;
     internal string RangeState="";
     internal string ReceiptKey;
+    internal string FolderReturnKey;
     internal int Cards, Visited, Attempts, Confirmed, Skipped, Windows, Muted, Rows, Buffered, Updates, MutedUpdates, ScanMs, Actions;
     internal string Build="等待检查", Status="等待启动";
     internal Totals Copy(){return (Totals)MemberwiseClone();}
@@ -74,6 +77,13 @@ internal sealed class WindowFlows {
     readonly Flow legacy;
     internal readonly Totals T;
     internal bool Occupied {get{return legacy!=null?legacy.Occupied:slots.Values.Any(x=>x.Flow.Occupied);}}
+    // Re-evaluate the live preview immediately before entering a folder.
+    // Stale or disabled previews cannot block every pass of the sublist.
+    internal bool BeforeFolder(Preview r){
+        if(r.Row.Has("recent-contact-item--selected")||!Flow.Followable(cfg,r))return false;
+        Slot slot;
+        return !slots.TryGetValue(r.Page.Pid+"/"+r.Page.H.ToInt64(),out slot)||!slot.Flow.Handled(r);
+    }
     internal bool Busy(Surface p){
         if(p.Permit!=null&&p.Permit.YieldInput)return true;
         Slot s;
@@ -104,7 +114,7 @@ internal sealed class WindowFlows {
     }
     internal void Frame(List<Surface> pages,long now){
         if(cfg.Stopped())return;
-        cfg.Hot.Observe(pages,now);T.HotChats=cfg.Hot.Count(now);
+        cfg.Hot.Observe(pages,now,cfg.Words);T.HotChats=cfg.Hot.Count(now);
         if(legacy!=null){legacy.Frame(pages,now);return;}
         string request=Interlocked.Exchange(ref cfg.DismissRequest,null);
         T.ReceiptKey=null;
@@ -213,6 +223,12 @@ internal class Flow {
     }
     internal void End(){Missed(Miss.Stopped);Tried=false;pending=null;result=null;opening="";markers.Clear();rows.Clear();rechecked.Clear();used.Clear();recent.Clear();alerts.Clear();lastStamp.Clear();signatures.Clear();mutedLast.Clear();}
     static bool Yield(Surface p){return p.Permit!=null&&p.Permit.MainPriority&&p.Permit.YieldInput;}
+    internal bool Handled(Preview r){return rows.ContainsKey(r.Stamp);}
+    internal static bool Followable(Options cfg,Preview r){
+        if(Rules.Ordinary(r.Type))return true;
+        if(r.Type==Kind.Secret)return cfg.Words&&(!r.Page.NoSend||r.Page.Permit!=null&&r.Page.Permit.MainPriority);
+        return (r.Type==Kind.Chain||r.Type==Kind.Draw)&&cfg.Play&&!cfg.Quiet;
+    }
     List<Preview> TrackMarkers(List<Surface> pages,long now){
         foreach(var key in markers.Where(k=>k.Value.Expired(now)||rows.ContainsKey(k.Value.Stamp)).Select(k=>k.Key).ToArray())markers.Remove(key);
         var previews=new List<Preview>();
@@ -223,7 +239,7 @@ internal class Flow {
                 previews.Add(r);
                 if(r.Recalled)continue;
                 if(r.Row.Has("recent-contact-item--selected")||rows.ContainsKey(r.Stamp)||String.IsNullOrEmpty(r.Row.Runtime)||
-                    r.Type==Kind.Voice||r.Type==Kind.Chain||r.Type==Kind.Draw||r.Type==Kind.Secret&&!cfg.Words){
+                    Rules.Unsupported(r.Type)||r.Type==Kind.Chain||r.Type==Kind.Draw||r.Type==Kind.Secret&&!cfg.Words){
                     markers.Remove(r.Key);continue;
                 }
                 if(markers.Count>=80&&!markers.ContainsKey(r.Key))continue;
@@ -268,7 +284,7 @@ internal class Flow {
     }
     bool Run(Operation op,Surface p,Node n,Popup box,string extra){
         beforeDispatch=false;
-        if(Tried||cfg.ObserveOnly||cfg.Stopped()||n==null||cfg.Quiet!=p.Silent||Yield(p))return false;
+        if(Tried||!DesktopActions.Enabled(cfg,op)||n==null||cfg.Quiet!=p.Silent||Yield(p))return false;
         if(cfg.Protect&&(p.Permit==null||!p.Permit.CanRoute(op)))return false;
         if(cfg.Quiet&&(op==Operation.Drawing||op==Operation.Chain||op==Operation.Word&&box!=null&&box.TextBox!=null))return false;
         // Even a failed call may have changed QQ. Never try another target
@@ -349,10 +365,10 @@ internal class Flow {
             Note("open"+p.H,"已有红包弹窗，等待你关闭后继续检查这个窗口。",now,45000);
         foreach(var c in cards){
             if(used.ContainsKey(c.Token))continue;
-            if(c.Done||c.Mobile||c.Blocked||c.Type==Kind.Voice) {
+            if(c.Done||c.Mobile||c.Blocked||Rules.Unsupported(c.Type)) {
                 used[c.Token]=now;T.Cards++;T.Skipped++;
                 if(c.Done)T.SkipEnded++;else if(c.Blocked)T.SkipRisk++;else if(c.Mobile)T.SkipPhone++;else T.SkipMode++;
-                Note("skip"+c.Caption+c.Done,c.Caption+" · "+(c.Done?"已领完、已领取或已过期，跳过。":c.Blocked?"含支付或验证提示，已跳过。":c.Mobile?"QQ 要求用手机操作，跳过。":"语音领取已关闭。"),now,6000);continue;
+                Note("skip"+c.Caption+c.Done,c.Caption+" · "+(c.Done?"已领完、已领取或已过期，跳过。":c.Blocked?"含支付或验证提示，已跳过。":c.Mobile?"QQ 要求用手机操作，跳过。":c.Type==Kind.Voice?"语音领取已关闭。":"无法确认红包玩法，已跳过。"),now,6000);continue;
             }
             if(c.Page.Elements.Any(Rules.IsClose)||!c.Box.Clickable) {
                 if(!c.Box.Clickable)Note("noclick","发现卡片，QQ 未提供调用能力，未点击。",now,15000);
@@ -390,8 +406,7 @@ internal class Flow {
         }
         foreach(var r in previews) {
             if(rows.ContainsKey(r.Stamp))continue;
-            if(r.Type==Kind.Voice||r.Type==Kind.Secret&&(!cfg.Words||r.Page.NoSend&&!(r.Page.Permit!=null&&r.Page.Permit.MainPriority))||
-                (r.Type==Kind.Chain||r.Type==Kind.Draw)&&(!cfg.Play||cfg.Quiet)){
+            if(!Followable(cfg,r)){
                 rows[r.Stamp]=now;continue;
             }
             long prior;if(recent.TryGetValue(r.Key,out prior)&&now-prior<(cfg.Priority?350:2400))continue;
@@ -513,6 +528,7 @@ internal class Flow {
         string answer="";
         Operation op=Operation.None;Node target=null;
         if(dlg.Type==Kind.Voice){StandDown(now,"语音红包已跳过。",true,Miss.Disabled);return;}
+        if(dlg.Type==Kind.Other){StandDown(now,"无法确认红包玩法，已保留弹窗。",true,Miss.Disabled);return;}
         if(dlg.Type==Kind.Secret){
             if(!cfg.Words||blockSend||page.NoSend){StandDown(now,"当前模式不发送口令，请手动处理。",true,Miss.Disabled);return;}
             answer=dlg.Prompt.Length>0?dlg.Prompt:pending.Type==Kind.Secret?pending.Hint:"";
@@ -528,7 +544,7 @@ internal class Flow {
             }else if(dlg.Type==Kind.Draw && dlg.Canvas!=null&&dlg.Submit!=null&&Sketch.Known(topic)) {
                 target=dlg.Canvas;answer=topic;op=Operation.Drawing;
             }
-        }else if(dlg.Open!=null){
+        }else if(dlg.Open!=null&&Rules.Ordinary(pending.Type)&&Rules.Ordinary(dlg.Type)){
             op=Operation.Open;target=dlg.Open;
         }
         if(op==Operation.None){

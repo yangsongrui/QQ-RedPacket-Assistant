@@ -233,8 +233,81 @@ internal static class FlowTests {
         hot.Tick(8020,Page(previews:new[]{"普通","活跃|[QQ红包] 五"}));
         Check(hot.T.Visited==3&&hot.IO.Targets.Last()=="row.普通","Reserve every third turn for a less active conversation");
     }
+    static Surface Rebuild(Surface p){
+        return new Surface(p.Root){Pid=p.Pid,H=p.H,Permit=p.Permit};
+    }
+    static Surface SpecialCard(string label,string title="合成会话"){
+        var p=Page("special",title:title);
+        var card=Rules.Cards(p).Single().Box;
+        card.Text=label;
+        card.Kids[0].Text="QQ红包";
+        return p;
+    }
+    static void DisabledModes(){
+        // A generic wallet label must not hide a separate, explicit type.
+        foreach(string label in new[]{"[QQ红包] [口令红包]","【QQ红包】 语音红包","[QQ红包] 画图红包","[QQ红包] 【成语接龙红包】"}){
+            var s=new Case();
+            s.Tick(0,Page(previews:new[]{"不适用|"+label,"普通会话"}));
+            Check(s.IO.Trace=="Session"&&s.IO.Targets.Single()=="row.普通会话",
+                "Disabled marker leaves the next ordinary preview eligible immediately "+label);
+        }
+        var unknown=new Case();var mixed=Page("normal,unknown");
+        var other=Rules.Cards(mixed).Last().Box;
+        other.Text=other.Kids[0].Text="未识别玩法红包";
+        unknown.Tick(0,mixed);
+        Check(unknown.IO.Targets.Single()=="normal"&&unknown.T.SkipMode==1&&unknown.T.Attempts==1,
+            "An unknown card never displaces a recognized ordinary card");
+        var typed=new Case();
+        foreach(string label in new[]{"语音红包","口令红包","画图红包","接龙红包","特殊红包"}){
+            var p=SpecialCard(label);Rules.Cards(p).Single().Box.Runtime=label;
+            typed.Tick(typed.T.Cards*20,p);
+        }
+        Check(typed.IO.Trace==""&&typed.T.SkipMode==5,"Explicit card types override a generic child caption");
+        var after=new Case();
+        var marked=Page("a");Rules.Cards(marked).Single().Box.Add(Text("语音红包"));
+        after.Cfg.Words=after.Cfg.Play=true;after.Tick(0,Rebuild(marked));
+        Check(after.IO.Trace==""&&after.T.SkipMode==1,"An independent voice label is not opt-in text or drawing");
+        var normal=new Case();
+        var ordinary=Page("a");
+        Rules.Cards(ordinary).Single().Box.Kids[1].Text="口令就是天天开心";
+        normal.Tick(0,ordinary);
+        var good=Page(result:"open");good.Root.Kids.Last().Add(Text("祝福中也可以提到口令"));
+        normal.Tick(40,Rebuild(good));normal.Tick(100,Page(result:"credit"));
+        Check(normal.IO.Trace=="Card Open Close"&&normal.T.Confirmed==1,
+            "An ordinary greeting mentioning a phrase is not a special packet");
+        var generic=new Case();
+        generic.Tick(0,Page(previews:new[]{"甲|[红包] 口令是一句祝福"}));
+        Check(generic.IO.Trace=="Session","Generic bracketed labels and conversational greetings still work");
+        foreach(string prompt in new[]{"口令：合成祝福","按住录音","请接龙：万众一心","请画出：太阳"}){
+            var s=new Case();s.Tick(0,Page("a"));
+            var d=Page(result:"open");d.Root.Kids.Last().Add(Text(prompt));
+            s.Tick(50,Rebuild(d));s.Tick(300,Rebuild(d));
+            Check(s.IO.Trace=="Card"&&s.T.Confirmed==0,
+                "A generic claim button cannot override a dedicated instruction "+prompt);
+        }
+        bool blocked=true;
+        foreach(string css in new[]{"record-btn","submit-btn","send-btn","voice-control","draw-canvas","chain-btn"}){
+            var s=new Case();s.Tick(0,Page("a"));
+            var d=Page(result:"open");var popup=d.Root.Kids.Last();
+            popup.Kids.RemoveAt(1);popup.Add(N(css,"领取",true,"Button"));
+            s.Tick(50,Rebuild(d));blocked&=s.IO.Trace=="Card"&&s.T.Limited==1;
+        }
+        Check(blocked,"A sending, recording or puzzle control labelled claim is never a normal open button");
+        var initial=Page("a");var cardBefore=Rules.Cards(initial).Single();
+        var changed=Page("a");Rules.Cards(changed).Single().Box.Add(Text("口令红包"));
+        changed=Rebuild(changed);
+        Check(Rules.Cards(changed).Single().Token==cardBefore.Token&&
+            !DesktopActions.Valid(Operation.Card,changed,cardBefore.Box,cardBefore,null,""),
+            "Fresh validation rejects an unchanged runtime ID and text with a changed child type");
+        var loading=new Case();
+        loading.Tick(0,Page(previews:new[]{"目标","另一群"}));
+        loading.Tick(70,SpecialCard("语音红包","目标"));
+        loading.Tick(280,Page("late",title:"目标"));
+        Check(loading.IO.Trace=="Session Card"&&loading.IO.Targets.Last()=="late"&&loading.T.PreviewTimeout==0,
+            "An old disabled card does not cancel loading of the requested ordinary packet");
+    }
     internal static int Run(){
-        count=0;Bursts();Redraw();TotalsByWindow();InputAndOrder();return count;
+        count=0;Bursts();Redraw();TotalsByWindow();InputAndOrder();DisabledModes();return count;
     }
 #endif
 }

@@ -86,6 +86,113 @@ internal static class UpgradeTests {
             if(Directory.Exists(folder)&&!Directory.EnumerateFileSystemEntries(folder).Any())Directory.Delete(folder);
         }
     }
+    static Surface Folded(){
+        var root=new Node("container-sidebar","","Group",false);
+        var back=root.Add(new Node("list-back","","Group",true){Runtime="b.41",R=new Rectangle(5,5,42,30)});
+        back.Add(new Node("","返回","Text",false));
+        root.Add(new Node("","群助手","Text",false));
+        var pane=root.Add(new Node("recent-contact-list q-scroll-view","","Pane",false){Runtime="p.30",R=new Rectangle(0,40,160,90)});
+        var row=pane.Add(new Node("recent-contact-item","","Group",true){Runtime="r.20",R=pane.R});
+        row.Add(new Node("","Synthetic conversation","Text",false));
+        return new Surface(root){Tray=true,H=(IntPtr)22,Pid=7,Snapshot=true,
+            Permit=new ChatPermit{MainPriority=true,Front=(IntPtr)66,Target=(IntPtr)22,ProcessId=7}};
+    }
+    static void ManualReturn(){
+        var cfg=new Options{Sweep=true,Folders=true,Priority=true,Quiet=true,Protect=true};
+        var p=Folded();
+        string page=FolderReturn.Identity(p);
+        Check(page!=null&&!page.Contains("Synthetic")&&!page.Contains("群助手"),"Stable sublist identity contains no conversation label");
+        p.Tray=false;
+        Check(FolderReturn.Identity(p)==null,"Manual return is limited to a hidden tray window");
+        p=Folded();p.Permit.InQQ=true;
+        Check(FolderReturn.Identity(p)==null,"The QQ foreground cannot be navigated by a stale manual action");
+        p=Folded();p.Permit.YieldInput=true;
+        Check(FolderReturn.Identity(p)==null,"A held input protects even an explicitly requested return");
+        p=Folded();p.Permit.ProcessId++;
+        Check(FolderReturn.Identity(p)==null,"A return cannot move to another owner");
+        p=Folded();p.Permit.Target=(IntPtr)123;
+        Check(FolderReturn.Identity(p)==null,"A return cannot move to another window");
+        p=Folded();p.Elements.Add(new Node("lucky-money-close-icon","","Group",true));
+        Check(FolderReturn.Identity(p)==null,"Packet results take precedence over list recovery");
+        p=Folded();p.Elements.Add(new Node("is-composing","","Group",false));
+        Check(FolderReturn.Identity(p)==null,"Composition forbids returning from a folder");
+        p=Folded();p.Elements.Add(new Node("list-back","","Group",true));
+        Check(FolderReturn.Identity(p)==null,"Two Back controls cannot authorize an action");
+        p=Folded();Folders.Back(p).Runtime="b.42";
+        Check(FolderReturn.Identity(p)!=page,"Rebuilt Back invalidates a displayed button");
+        p=Folded();ListScroll.Pane(p).Runtime="p.31";
+        Check(FolderReturn.Identity(p)!=page,"Rebuilt sublist invalidates a displayed button");
+        p=Folded();Folders.Back(p).Kids[0].Text="下一步";
+        Check(FolderReturn.Identity(p)==null,"A control with the wrong label is never a Back action");
+        var state=new FolderReturn();var totals=new Totals();long clock=0;
+        Func<string,string,bool> frame=(id,request)=>{
+            cfg.FolderReturnRequest=request;
+            var queued=state.Begin(cfg,totals,clock+=64);
+            return state.Current(cfg)&&state.Check(id,queued,totals);
+        };
+        Check(!frame(page,null)&&totals.FolderReturnKey==null,"One frame cannot present a manual button");
+        Check(!frame(page,null)&&totals.FolderReturnKey!=null,"The second stable frame can present an inert button");
+        string token=totals.FolderReturnKey;
+        Check(!frame(page,null)&&totals.FolderReturnKey==token,"A displayed button survives unchanged frames");
+        Check(frame(page,token)&&totals.FolderReturnKey==null&&cfg.FolderReturnRequest==null,"A valid manual instruction is consumed once");
+        Check(!frame(page,token)&&!frame(page,token),"A double click or replay cannot trigger a second action");
+        frame(page,null);frame(page,null);token=totals.FolderReturnKey;
+        Check(token!=null&&!frame("replacement",token),"A request for an old tree is discarded");
+        frame(page,null);frame(page,null);token=totals.FolderReturnKey;clock+=1300;
+        Check(token!=null&&!frame(page,token),"A stalled reader drops pending requests");
+        frame(page,null);token=totals.FolderReturnKey;
+        state.Begin(cfg,totals,clock+=64);
+        Check(token!=null&&!frame(page,token),"One interrupted scan invalidates the previous identity");
+        frame(page,null);token=totals.FolderReturnKey;
+        var obs=new Observer(cfg);
+        obs.RequestFolderReturn(token);
+        obs.SetSweep(true,false,false);obs.SetSweep(true,false,true);
+        Check(token!=null&&cfg.FolderReturnRequest==null&&!frame(page,token),"Toggling the sweep off and on consumes and revokes the old button");
+        cfg.ObserveOnly=true;obs.RequestFolderReturn("ignored");
+        Check(cfg.FolderReturnRequest==null&&!FolderReturn.Enabled(cfg),"Observation cannot request a return");
+        cfg.ObserveOnly=false;obs.Stop();obs.RequestFolderReturn("ignored");
+        Check(cfg.FolderReturnRequest==null&&!FolderReturn.Enabled(cfg),"A stopped assistant discards pending commands");
+    }
+    static void NoSend(){
+        var cfg=new Options{Quiet=true,Priority=true,Protect=true};
+        var posts=new[]{Operation.Word,Operation.Chain,Operation.Drawing};
+        Check(posts.All(a=>!DesktopActions.Enabled(cfg,a)),"Disabled sending is enforced independently at the dispatch layer");
+        Check(new[]{Operation.Session,Operation.Card,Operation.Open,Operation.Close}.All(a=>DesktopActions.Enabled(cfg,a)),
+            "Ordinary red packet operations remain available without messaging permissions");
+        cfg.Play=true;
+        Check(posts.All(a=>!DesktopActions.Enabled(cfg,a)),"Quiet mode cannot dispatch games even with a stale setting");
+        cfg.Words=true;
+        Check(DesktopActions.Enabled(cfg,Operation.Word)&&!DesktopActions.Enabled(cfg,Operation.Drawing),
+            "Text and game permissions are distinct");
+        cfg.Quiet=false;cfg.Words=false;
+        Check(!DesktopActions.Enabled(cfg,Operation.Word)&&DesktopActions.Enabled(cfg,Operation.Drawing)&&DesktopActions.Enabled(cfg,Operation.Chain),
+            "Play authorization never grants permission for phrases");
+        cfg.ObserveOnly=true;
+        Check(Enum.GetValues(typeof(Operation)).Cast<Operation>().All(a=>!DesktopActions.Enabled(cfg,a)),
+            "Observation cannot dispatch a desktop command");
+        Check(!DesktopActions.Enabled(null,Operation.Word)&&!DesktopActions.Enabled(new Options(),Operation.None),
+            "A missing configuration or operation is not an instruction");
+    }
+    static void FolderPriority(){
+        var cfg=FlowTests.Settings();cfg.SkipFirst=true;
+        var flows=new WindowFlows(cfg,new FlowTests.Recorder(),delegate{});
+        var first=FlowTests.Page(previews:new[]{"target|[QQ红包] earlier"});
+        var old=Rules.Previews(first).Single();
+        Check(flows.BeforeFolder(old),"A newly seen ordinary packet takes priority over entering the folder");
+        flows.Frame(new List<Surface>{first},0);
+        Check(!flows.BeforeFolder(old),"An ignored old preview cannot indefinitely prevent entering the folder");
+        var changed=FlowTests.Page(previews:new[]{"target|[QQ红包] later"});
+        Check(flows.BeforeFolder(Rules.Previews(changed).Single()),"A live change to the same row is considered before entering the folder");
+        var a=FlowTests.Page(previews:new[]{"target|[QQ红包] [口令红包] A"});
+        var b=FlowTests.Page(previews:new[]{"target|[QQ红包] [口令红包] B"});
+        var phrase=Rules.Previews(a).Single();
+        Check(!flows.BeforeFolder(phrase),"Disabled phrase previews leave the sublist reachable");
+        flows.Frame(new List<Surface>{a},100);flows.Frame(new List<Surface>{b},200);
+        Check(flows.T.HotChats==0&&flows.T.Visited==0,"Disabled phrases cannot redirect scanning via hot chat scores");
+        cfg=FlowTests.Settings();cfg.Words=true;
+        var enabled=new WindowFlows(cfg,new FlowTests.Recorder(),delegate{});
+        Check(enabled.BeforeFolder(phrase),"An enabled phrase still has priority over navigation");
+    }
     static void Reporting(){
         var io=new FlowTests.Recorder();
         var cfg=FlowTests.Settings();
@@ -116,10 +223,10 @@ internal static class UpgradeTests {
     }
     static int Main(){
         try{
-            Pacing();Input();Boundaries();Reporting();
+            Pacing();Input();Boundaries();Reporting();ManualReturn();NoSend();FolderPriority();
             int flows=FlowTests.Run(),hot=HotTests.Run(),settings=SettingsTests.Run();
             Console.WriteLine("Checked timing/input/paths={0} flows={1} hot={2} settings={3}",count,flows,hot,settings);
-            if(count!=34||flows!=48||hot!=20||settings!=4)throw new Exception("Unexpected test count");
+            if(count!=70||flows!=64||hot!=20||settings!=4)throw new Exception("Unexpected test count");
             return 0;
         }catch(Exception e){Console.Error.WriteLine(e);return 1;}
     }

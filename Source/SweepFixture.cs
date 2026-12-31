@@ -5,6 +5,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Diagnostics;
+using System.Threading;
 using System.Threading.Tasks;
 namespace QQNative {
 internal partial class GuardWebFixture {
@@ -35,12 +36,17 @@ function showChat(name,packet){
  get('dialog').innerHTML=name?'<button class=chat-header__contact-name>'+name+'</button><div role=group class=chat-msg-area><div role=group class=message><div role=group class=wallet-message>'+ (packet?'<div role=group class=lucky-money__bg onclick=""packetCard()""><p>普通红包</p><p>测试卡片</p></div>':'') +'</div></div></div><div role=toolbar aria-label=""工具栏"" class=chat-func-bar></div><textarea class=""ProseMirror ExEditor-qq-msg-editor is-empty""></textarea><div role=group class=lucky-money id=pop></div>':'';
 }
 function packetCard(){trace+='C';get('pop').innerHTML='<button class=lucky-money-close-icon onclick=""dismissTest()"">×</button><div role=group><p>普通红包</p><button class=lucky-money__open-btn onclick=""openTest()"">开</button></div>';}
-function openTest(){trace+='O';get('pop').innerHTML='<button class=lucky-money-close-icon onclick=""dismissTest()"">×</button><div role=group><p>已存入手机QQ钱包余额</p></div>';}
+function openTest(){
+ trace+='O';
+ const receipt=()=>{get('pop').innerHTML='<button class=lucky-money-close-icon onclick=""dismissTest()"">×</button><div role=group><p>已存入手机QQ钱包余额</p></div>';};
+ // Longer than the old two-second opening timeout, shorter than the result deadline.
+ if(scene==='slowFolderPacket')setTimeout(receipt,2120);else receipt();
+}
 function dismissTest(){trace+='X';done=true;showChat(selected,false);draw(true);}
 function count(){return inside?9:scene==='virtual'?162:58;}
 function name(i){return inside?'子群'+i:'会话'+i;}
-function folder(i){return !inside&&i===24&&['folder','folderPacket','noFolder','folderMotion'].includes(scene);}
-function packet(i){return !done&&((!inside&&i===48&&['deep','lateList'].includes(scene))||(inside&&i===6&&scene==='folderPacket'));}
+function folder(i){return !inside&&i===24&&['folder','folderPacket','slowFolderPacket','noFolder','folderMotion','disabledAtFolder'].includes(scene);}
+function packet(i){return !done&&((!inside&&i===48&&['deep','lateList'].includes(scene))||(inside&&i===6&&['folderPacket','slowFolderPacket'].includes(scene)));}
 function clickItem(i){
  if(folder(i)){trace+='F';folderPage(true);return;}
  if(packet(i)){trace+='R';showChat(name(i),true);}
@@ -53,7 +59,8 @@ function draw(force){
  if(!force&&prev===offset)return;prev=offset;let html='';
  for(let i=offset;i<Math.min(n,offset+19);i++){
   let item=folder(i), title=item?'群助手':name(i);
-  html+='<div role=group class=""recent-contact-item '+(selected==title?'recent-contact-item--selected':'')+'"" onclick=""clickItem('+i+')"" style=""top:'+(i*42)+'px""><div role=group class=item__content>'+(item?'<i role=img aria-label=""折叠标记""></i>':'')+'<span>'+title+'</span><span>10:06</span><span>'+(item?'5个群聊有新消息':packet(i)?'[QQ红包]':'一般消息')+'</span>'+(i%2===0?'<i class=no-disturb-icon role=img aria-label=""免打扰""></i>':'')+'</div></div>';
+  const summary=item?'5个群聊有新消息':packet(i)?'[QQ红包]':!inside&&i===23&&scene==='disabledAtFolder'?'[QQ红包] [口令红包]':'一般消息';
+  html+='<div role=group class=""recent-contact-item '+(selected==title?'recent-contact-item--selected':'')+'"" onclick=""clickItem('+i+')"" style=""top:'+(i*42)+'px""><div role=group class=item__content>'+(item?'<i role=img aria-label=""折叠标记""></i>':'')+'<span>'+title+'</span><span>10:06</span><span>'+summary+'</span>'+(i%2===0?'<i class=no-disturb-icon role=img aria-label=""免打扰""></i>':'')+'</div></div>';
  }
  dom.innerHTML=html;
 }
@@ -85,6 +92,75 @@ list.addEventListener('scroll',()=>{
 });
 </script></body></html>";
 
+    async Task SweepFrame(ChatGuard guard,WindowFlows flow,RangeScan range,Stopwatch watch,bool frontMode,int i){
+        if(!LocalHidden())throw new Exception("Mock is no longer hidden");
+        await Task.Run(()=>{
+            var p=Scanner.ReadOne(browser,true);
+            if(p==null||p.Pid!=pid||p.H!=browser||!p.Recent||!p.Tray)throw new Exception("No synthetic list");
+            var pages=guard.Select(new List<Surface>{p},guard.MockFront(),frontMode,IntPtr.Zero,watch.ElapsedMilliseconds).Where(Win.CanRead).ToList();
+            if(verbose&&i==5&&Folders.Inside(p)&&pages.Count==1){
+                var q=Scanner.ReadOne(browser);q.Permit=pages[0].Permit;
+                var link=q.Elements.FirstOrDefault(n=>n.Has("list-back"));
+                Console.WriteLine("test: valid="+Win.CanUse(q)+" inside="+Folders.Inside(q)+" chat="+q.Chat+" role="+link.Role+" clickable="+link.Clickable+" live="+link.Live+" title="+Folders.Title(link)+" pick="+(Folders.Pick(q,FolderAction.Back,"")!=null)+" resolved="+(TrayAction.Resolve(q,link)!=null)+" rect="+link.R);
+            }
+            flow.Frame(pages,watch.ElapsedMilliseconds);range.Scan(pages,flow,watch.ElapsedMilliseconds);
+            if(verbose)Console.WriteLine("n="+i+" rows="+flow.T.Rows+" seen="+flow.T.Seen+" rounds="+flow.T.Rounds+" status="+flow.T.RangeState);
+        });
+        await Task.Delay(63);
+    }
+
+    // Mirror a dashboard click by copying the displayed capability. No direct
+    // invocation of Back is allowed in this fixture, even for the success case.
+    async Task<bool> FolderReturnCase(string name){
+        if(await Js("initSweep('userFolder');inside&&trace===''")!="true")
+            throw new Exception("Could not prepare the user-opened synthetic folder");
+        await Task.Delay(120);
+        var cfg=new Options{Priority=true,Quiet=true,Protect=true,Follow=true,Words=true,
+            Sweep=true,Folders=true,ObserveOnly=false,Stopped=()=>!LocalHidden()};
+        var guard=new ChatGuard{Priority=true,MockFront=()=>new IntPtr(-10)};
+        Action<string> log=s=>{if(verbose)Console.WriteLine("  "+s);};
+        var flow=new WindowFlows(cfg,new DesktopActions(cfg.Stopped),log);
+        var range=new RangeScan(cfg,log);
+        var watch=Stopwatch.StartNew();int frame=0;
+        Func<Task> tick=()=>SweepFrame(guard,flow,range,watch,false,frame++);
+        await tick();
+        bool ok=flow.T.FolderReturnKey==null;
+        for(int i=0;i<20&&(i<3||String.IsNullOrEmpty(flow.T.FolderReturnKey));i++)await tick();
+        string copy=flow.T.Copy().FolderReturnKey;
+        ok&=!String.IsNullOrEmpty(copy)&&flow.T.Pages==0&&await Js("inside&&trace===''&&list.scrollTop===0")=="true";
+        bool positive=name=="returnOnce";
+        if(ok){
+            Interlocked.Exchange(ref cfg.FolderReturnRequest,copy);
+            if(name=="returnChanged"){
+                // The same title and position, but a newly created Back button.
+                await Js("folderPage(true)");await Task.Delay(140);
+            }else if(name=="returnDisabled")cfg.Folders=false;
+            await tick();
+            ok&=cfg.FolderReturnRequest==null&&flow.T.FolderReturnKey==null;
+            cfg.Folders=true;
+            if(positive){
+                for(int i=0;i<65&&flow.T.Rounds==0;i++)await tick();
+                ok&=flow.T.LastSize==58&&flow.T.Pages>=3&&flow.T.SeenFolders==9&&
+                    flow.T.FolderReturnKey==null&&await Js("trace==='B'&&!inside&&selected===''")=="true";
+                // Reopen an equivalent folder and replay the first dashboard
+                // request. The previous approval must not transfer to it.
+                await Js("folderPage(true)");await Task.Delay(140);
+                for(int i=0;i<30&&String.IsNullOrEmpty(flow.T.FolderReturnKey);i++)await tick();
+                ok&=!String.IsNullOrEmpty(flow.T.FolderReturnKey)&&flow.T.FolderReturnKey!=copy;
+                Interlocked.Exchange(ref cfg.FolderReturnRequest,copy);
+            }
+            for(int i=0;i<5;i++)await tick();
+            if(!positive)ok&=flow.T.Pages==0&&flow.T.Rounds==0;
+        }
+        string trace=(await Js("trace")).Trim('"'),expected=positive?"B":"";
+        ok&=cfg.FolderReturnRequest==null&&trace==expected&&!guard.Interrupted&&LocalHidden()&&
+            flow.T.Visited==0&&flow.T.Attempts==0&&await Js("inside&&list.scrollTop===0&&get('area').scrollTop===0")=="true";
+        Console.WriteLine("{0} sweep-{1} offered={2} trace={3} expected={4} main={5} rounds={6} time_ms={7}",
+            ok?"PASS":"FAIL",name,!String.IsNullOrEmpty(copy),trace==""?"-":trace,expected==""?"-":expected,
+            flow.T.LastSize,flow.T.Rounds,watch.ElapsedMilliseconds);
+        flow.End();return ok;
+    }
+
     async Task<bool> SweepCase(string name){
         if(name=="virtual"){
             view.NavigateToString(SweepHtml);await Task.Delay(550);
@@ -92,7 +168,7 @@ list.addEventListener('scroll',()=>{
         await Js("initSweep('"+name+"')");await Task.Delay(120);
         bool frontMode=name=="visible"||name=="pause";
         var guard=new ChatGuard{Priority=true,MockFront=()=>frontMode?browser:new IntPtr(-10)};
-        var cfg=new Options{Priority=true,Quiet=true,Protect=true,Follow=true,Words=true,Sweep=true,
+        var cfg=new Options{Priority=true,Quiet=true,Protect=true,Follow=true,Words=name!="disabledAtFolder",Sweep=true,
             SweepVisible=name=="visible",Folders=name!="noFolder",ObserveOnly=name=="passive",Stopped=()=>!LocalHidden()};
         Action<string> log=s=>{if(verbose)Console.WriteLine("  "+s);};
         var flow=new WindowFlows(cfg,new DesktopActions(cfg.Stopped),log);
@@ -101,30 +177,21 @@ list.addEventListener('scroll',()=>{
         bool passive=new[]{"passive","userFolder","pause","unsafe"}.Contains(name);
         int max=passive?4:90;
         for(int i=0;i<max;i++){
-            if(!LocalHidden())throw new Exception("Mock is no longer hidden");
-            await Task.Run(()=>{
-                var p=Scanner.ReadOne(browser,true);
-                if(p==null||p.Pid!=pid||!p.Recent||!p.Tray)throw new Exception("No synthetic list");
-                var pages=guard.Select(new List<Surface>{p},guard.MockFront(),frontMode,IntPtr.Zero,watch.ElapsedMilliseconds).Where(Win.CanRead).ToList();
-                if(verbose&&i==5&&Folders.Inside(p)&&pages.Count==1){
-                    var q=Scanner.ReadOne(browser);q.Permit=pages[0].Permit;
-                    var link=q.Elements.FirstOrDefault(n=>n.Has("list-back"));
-                    Console.WriteLine("test: valid="+Win.CanUse(q)+" inside="+Folders.Inside(q)+" chat="+q.Chat+" role="+link.Role+" clickable="+link.Clickable+" live="+link.Live+" title="+Folders.Title(link)+" pick="+(Folders.Pick(q,FolderAction.Back,"")!=null)+" resolved="+(TrayAction.Resolve(q,link)!=null)+" rect="+link.R);
-                }
-                flow.Frame(pages,watch.ElapsedMilliseconds);range.Scan(pages,flow,watch.ElapsedMilliseconds);
-                if(verbose)Console.WriteLine("n="+i+" rows="+flow.T.Rows+" seen="+flow.T.Seen+" rounds="+flow.T.Rounds+" status="+flow.T.RangeState);
-            });
-            await Task.Delay(63);
+            await SweepFrame(guard,flow,range,watch,frontMode,i);
             if(!passive&&flow.T.Rounds>0&&!flow.Occupied)break;
             if(guard.Interrupted)break;
         }
         var trace=(await Js("trace")).Trim('"');
-        var expected=name=="deep"||name=="lateList"?"RCOX":name=="folder"||name=="folderMotion"?"FBA":name=="folderPacket"?"FRCOXBA":"";
+        bool folderPacket=name=="folderPacket"||name=="slowFolderPacket";
+        bool simpleFolder=name=="folder"||name=="folderMotion"||name=="disabledAtFolder";
+        var expected=name=="deep"||name=="lateList"?"RCOX":simpleFolder?"FBA":folderPacket?"FRCOXBA":"";
         bool ok=trace==expected&&!guard.Interrupted&&LocalHidden()&&await Js("get('area').scrollTop===0")=="true";
         if(passive)ok&=flow.T.Pages==0&&await Js("list.scrollTop===0")=="true";
         else ok&=flow.T.Rounds>=1&&flow.T.Pages>=3;
-        if(name=="folder"||name=="folderPacket"||name=="folderMotion")ok&=flow.T.SeenFolders==9&&flow.T.LastSize==57&&await Js("!inside && selected==='会话1'")=="true";
-        if(name=="deep"||name=="folderPacket"||name=="lateList")ok&=flow.T.Confirmed==1&&flow.T.Visited==1;
+        if(simpleFolder||folderPacket)ok&=flow.T.SeenFolders==9&&flow.T.LastSize==57&&await Js("!inside && selected==='会话1'")=="true";
+        if(name=="disabledAtFolder")ok&=flow.T.Visited==0&&flow.T.Attempts==0;
+        if(name=="deep"||folderPacket||name=="lateList")ok&=flow.T.Confirmed==1&&flow.T.Visited==1;
+        if(name=="slowFolderPacket")ok&=watch.ElapsedMilliseconds>=2100;
         if(name=="lateList")ok&=flow.T.Seen==58&&flow.T.LastSize==58;
         if(name=="virtual")ok&=flow.T.Seen==162&&flow.T.SeenMuted==81&&flow.T.LastSize==162;
         Console.WriteLine("{0} sweep-{1} trace={2} expected={3} seen={4} folder={5} rounds={6} turns={7} time_ms={8}",

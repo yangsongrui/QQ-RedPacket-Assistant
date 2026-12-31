@@ -17,7 +17,26 @@ internal interface IDispatchState {bool Dispatched {get;}}
 internal class DesktopActions : IActions,IDispatchState {
     public bool Dispatched {get;private set;}
     readonly Func<bool> cancelled;
+    readonly Options options;
     internal DesktopActions(Func<bool> stop) { cancelled=stop; }
+    internal DesktopActions(Options cfg):this(cfg.Stopped) { options=cfg; }
+    internal static bool Enabled(Options cfg,Operation act){
+        if(cfg==null||cfg.ObserveOnly||cfg.Stopped())return false;
+        switch(act){
+            case Operation.Word:return cfg.Words;
+            case Operation.Chain:
+            case Operation.Drawing:return cfg.Play&&!cfg.Quiet;
+            case Operation.Card:
+            case Operation.Open:
+            case Operation.Close:
+            case Operation.DismissCredit:
+            case Operation.Session:return true;
+            default:return false;
+        }
+    }
+    // Legacy fixture callers supply cancellation only. Production also checks
+    // settings at dispatch, independently of the state machine's routing.
+    bool Allowed(Operation act){return options==null?!cancelled():Enabled(options,act);}
     internal static bool Same(Node n,Node x){
         return n!=null && x!=null && (n==x||(!String.IsNullOrEmpty(n.Runtime)&&n.Runtime==x.Runtime && n.Css==x.Css && n.Text==x.Text));
     }
@@ -26,15 +45,15 @@ internal class DesktopActions : IActions,IDispatchState {
         if(current.Permit!=null&&!current.Permit.CanRoute(act))return false;
         if(current.Silent&&(act==Operation.Chain||act==Operation.Drawing||act==Operation.Word&&d!=null&&d.TextBox!=null))return false;
         if(act==Operation.Session)
-            return n.Has("recent-contact-item")&&Rules.Previews(current).Any(x=>Same(x.Row,n))&&!n.Has("recent-contact-item--selected")&&!current.Elements.Any(Rules.IsClose);
+            return n.Has("recent-contact-item")&&Rules.Previews(current).Any(x=>Same(x.Row,n)&&!Rules.Unsupported(x.Type))&&!n.Has("recent-contact-item--selected")&&!current.Elements.Any(Rules.IsClose);
         if(act==Operation.Card)
-            return card!=null && !current.Elements.Any(Rules.IsClose)&&Rules.Cards(current).Any(x=>Same(x.Box,n)&&x.Token==card.Token&&!x.Done&&!x.Mobile&&!x.Blocked&&x.Type!=Kind.Voice);
+            return card!=null && !current.Elements.Any(Rules.IsClose)&&Rules.Cards(current).Any(x=>Same(x.Box,n)&&x.Token==card.Token&&x.Type==card.Type&&!x.Done&&!x.Mobile&&!x.Blocked&&!Rules.Unsupported(x.Type));
         if(act==Operation.DismissCredit)
             return card==null&&answer!=null&&answer==Rules.ReceiptKey(current,d)&&Same(n,d.Close)&&Rules.IsClose(n);
         if(d==null||card==null||d.Page.H!=current.H || card.Page.H!=current.H || d.Page.Pid!=current.Pid)return false;
         if(act==Operation.Close)return Same(n,d.Close)&&Rules.IsClose(n)&&!d.Blocked&&(d.Claimed||d.Done||d.Mobile);
-        if(d.Done||d.Mobile||d.Blocked||d.Claimed||d.Type==Kind.Voice)return false;
-        if(act==Operation.Open)return Same(n,d.Open)&&d.Type!=Kind.Secret&&d.Type!=Kind.Chain&&d.Type!=Kind.Draw;
+        if(d.Done||d.Mobile||d.Blocked||d.Claimed||Rules.Unsupported(d.Type)||Rules.Unsupported(card.Type))return false;
+        if(act==Operation.Open)return Same(n,d.Open)&&Rules.Ordinary(card.Type)&&Rules.Ordinary(d.Type);
         if(act==Operation.Word)return !(current.Permit!=null&&current.Permit.MainPriority&&ChatGuard.HasContent(current))&&
             d.Type==Kind.Secret&&Same(n,d.Secret)&&Rules.SafePhrase(answer)&&answer==(d.Prompt.Length>0?d.Prompt:card.Hint);
         string topic=d.Prompt.Length>0?d.Prompt:card.Hint;
@@ -50,23 +69,23 @@ internal class DesktopActions : IActions,IDispatchState {
         if(n.Runtime.Length>0&&String.Join(".",n.El.GetRuntimeId())!=n.Runtime)return false;
         return true;
     }
-    bool Invoke(Surface p,Node n) {
-        if(cancelled()||!StillHere(p,n))return false;
-        if(p.Silent)return TrayAction.Execute(p,n,cancelled,delegate{Dispatched=true;});
+    bool Invoke(Operation act,Surface p,Node n) {
+        if(!Allowed(act)||!StillHere(p,n))return false;
+        if(p.Silent)return TrayAction.Execute(p,n,()=>!Allowed(act),delegate{Dispatched=true;});
         object obj;
-        if(n.El.TryGetCurrentPattern(InvokePattern.Pattern,out obj) && !cancelled()) {
+        if(n.El.TryGetCurrentPattern(InvokePattern.Pattern,out obj) && Allowed(act)) {
             Dispatched=true;((InvokePattern)obj).Invoke();return true;
         }
         return false;
     }
-    bool Fill(Surface p,Node n,string phrase){
-        if(p.Silent||!Rules.SafePhrase(phrase)||cancelled()||!StillHere(p,n)||n.Role!="Edit"||!n.CanSet)return false;
+    bool Fill(Operation act,Surface p,Node n,string phrase){
+        if(p.Silent||!Rules.SafePhrase(phrase)||!Allowed(act)||!StillHere(p,n)||n.Role!="Edit"||!n.CanSet)return false;
         object obj;
         if(!n.El.TryGetCurrentPattern(ValuePattern.Pattern,out obj))return false;
         var f=(ValuePattern)obj;
-        if(f.Current.IsReadOnly||f.Current.Value.Length>0||cancelled())return false;
+        if(f.Current.IsReadOnly||f.Current.Value.Length>0||!Allowed(act))return false;
         f.SetValue(phrase);
-        return !cancelled()&&f.Current.Value==phrase;
+        return Allowed(act)&&f.Current.Value==phrase;
     }
     static Surface Refresh(Surface page) {
         var fresh=Scanner.ReadOne(page.H);
@@ -82,7 +101,7 @@ internal class DesktopActions : IActions,IDispatchState {
     public bool Run(Operation act, Surface page,Node n,Card card,Popup dialog,string answer){
         Dispatched=false;
         try{
-            if(cancelled()||!Win.CanRead(page)||!Valid(act,page,n,card,dialog,answer))return false;
+            if(!Allowed(act)||!Win.CanRead(page)||!Valid(act,page,n,card,dialog,answer))return false;
             if(page.Silent&&(act==Operation.Chain||act==Operation.Drawing||dialog!=null&&dialog.TextBox!=null&&act==Operation.Word))return false;
             if(act==Operation.Session){
                 if((!page.Silent||Win.Active(page.H))&&Win.MouseBusy)return false;
@@ -90,8 +109,9 @@ internal class DesktopActions : IActions,IDispatchState {
                 var first=Rules.Previews(page).FirstOrDefault(x=>Same(x.Row,n));
                 if(first==null)return false;
                 var now=Refresh(page);if(now==null||now.Elements.Any(Rules.IsClose))return false;
-                var entry=Rules.Previews(now).FirstOrDefault(x=>x.Key==first.Key && x.Stamp==first.Stamp && !x.Row.Has("recent-contact-item--selected"));
-                return entry!=null && (page.Silent&&!Win.Active(now.H)||!Win.MouseBusy) && Invoke(now,entry.Row);
+                var entry=Rules.Previews(now).FirstOrDefault(x=>x.Key==first.Key && x.Stamp==first.Stamp &&
+                    x.Type==first.Type&&!Rules.Unsupported(x.Type)&&!x.Row.Has("recent-contact-item--selected"));
+                return entry!=null && (page.Silent&&!Win.Active(now.H)||!Win.MouseBusy) && Invoke(act,now,entry.Row);
             }
             if(act==Operation.Card) {
                 if(!Rules.IsPacketNode(n)||!page.Snapshot&&!StillHere(page,n))return false;
@@ -99,26 +119,26 @@ internal class DesktopActions : IActions,IDispatchState {
                     var fresh=Refresh(page);
                     if(fresh==null||fresh.Selected!=page.Selected||!Valid(act,fresh,n,card,null,""))return false;
                     var copy=Rules.Cards(fresh).FirstOrDefault(c=>c.Token==card.Token&&Same(c.Box,n));
-                    return copy!=null&&Invoke(fresh,copy.Box);
+                    return copy!=null&&Invoke(act,fresh,copy.Box);
                 }
-                return Invoke(page,n);
+                return Invoke(act,page,n);
             }
             var live=Refresh(page);
             if(live==null||live.Pid!=page.Pid||live.Selected!=page.Selected||live.Tray!=page.Tray)return false;
             var modal=Rules.Dialog(live,act==Operation.DismissCredit?Kind.Common:card.Type);
             if(modal==null || !Same(dialog.Close,modal.Close) || dialog.Signature!=modal.Signature || !Valid(act,live,n,card,modal,answer))return false;
-            if(act==Operation.Close||act==Operation.DismissCredit)return Invoke(live,modal.Close);
-            if(act==Operation.Open)return Invoke(live,modal.Open);
+            if(act==Operation.Close||act==Operation.DismissCredit)return Invoke(act,live,modal.Close);
+            if(act==Operation.Open)return Invoke(act,live,modal.Open);
             if(act==Operation.Word||act==Operation.Chain) {
-                if(modal.TextBox!=null && !Fill(live,modal.TextBox,answer))return false;
-                return Invoke(live,act==Operation.Word?modal.Secret:modal.Submit);
+                if(modal.TextBox!=null && !Fill(act,live,modal.TextBox,answer))return false;
+                return Invoke(act,live,act==Operation.Word?modal.Secret:modal.Submit);
             }
             if(act==Operation.Drawing) {
-                if(!Draw(live,modal,answer)||cancelled())return false;
+                if(!Draw(live,modal,answer)||!Allowed(act))return false;
                 var after=Scanner.ReadOne(live.H);
                 var check=after==null?null:Rules.Dialog(after,card.Type);
                 if(check==null || !Same(check.Close,modal.Close)||check.Blocked||check.Mobile||check.Done||check.Claimed||check.Type!=Kind.Draw||!Same(check.Submit,modal.Submit))return false;
-                return Invoke(after,check.Submit);
+                return Invoke(act,after,check.Submit);
             }
         }catch(Exception){}
         return false;
@@ -137,14 +157,14 @@ internal class DesktopActions : IActions,IDispatchState {
             try{
                 foreach(var q in line){
                     var pt=new Point(r.Left+r.Width*q.X/100,r.Top+r.Height*q.Y/100);
-                    if(cancelled()||!Win.Active(page.H)||Win.MouseBusy||Win.WindowFromPoint(pt)!=handle||!r.Contains(pt))return false;
+                    if(!Allowed(Operation.Drawing)||!Win.Active(page.H)||Win.MouseBusy||Win.WindowFromPoint(pt)!=handle||!r.Contains(pt))return false;
                     pos=Win.LParam(handle,pt);
                     if(!Win.PostMessage(handle,held?0x0200U:0x0201U,(IntPtr)1,pos))return false;
                     held=true;Thread.Sleep(9);
                 }
             }finally{if(held&&Win.IsWindow(handle)&&Win.Owner(handle)==page.Pid)Win.PostMessage(handle,0x0202,IntPtr.Zero,pos);}
         }
-        return !cancelled();
+        return Allowed(Operation.Drawing);
     }
 }
 }

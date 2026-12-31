@@ -20,8 +20,17 @@ internal sealed class Observer {
         if(!opt.ObserveOnly&&!opt.Stopped()&&opt.Priority&&opt.Quiet&&opt.Protect&&key!=null)
             Interlocked.Exchange(ref opt.DismissRequest,key);
     }
+    internal void RequestFolderReturn(string key){
+        if(!String.IsNullOrEmpty(key)&&FolderReturn.Enabled(opt))
+            Interlocked.Exchange(ref opt.FolderReturnRequest,key);
+    }
     internal void SetSweep(bool enabled,bool always,bool folder){
+        bool change=enabled!=opt.Sweep||folder!=opt.Folders;
         opt.SweepVisible=always;opt.Folders=folder;opt.Sweep=enabled;
+        if(change){
+            Interlocked.Increment(ref opt.FolderEpoch);
+            Interlocked.Exchange(ref opt.FolderReturnRequest,null);
+        }
     }
     internal static int Delay(bool priority,bool guarded,bool quiet,int windows,bool busy,int scanMs,long elapsed){
         if(priority){
@@ -44,7 +53,7 @@ internal sealed class Observer {
         var meter=Stopwatch.StartNew();
         var scan=new Scanner(opt.Quiet,opt.Protect,true);
         var guard=scan.Protect?new ChatGuard{Priority=opt.Priority,InputMode=opt.InputMode}:null;
-        var flow=new WindowFlows(opt,new DesktopActions(opt.Stopped),delegate(string s){if(!opt.Stopped())Log(s);});
+        var flow=new WindowFlows(opt,new DesktopActions(opt),delegate(string s){if(!opt.Stopped())Log(s);});
         var sweep=new RangeScan(opt,delegate(string s){if(!opt.Stopped())Log(s);});
         long last=-1000,problem=-30000,slow=-30000,previous=-1;
         WindowWake wake=null;
@@ -100,6 +109,7 @@ internal sealed class Observer {
                     if(start-last>(flow.Occupied?120:420)){OnFrame(flow.T.Copy());last=start;}
                 }catch(Exception){
                     // A partial scan cannot authorize a new command.
+                    sweep.CancelReturn(flow.T);
                     if(opt.Quiet)flow.Pause(meter.ElapsedMilliseconds);
                     if(start-problem>12000){Log("界面正在变化，本次不操作。");problem=start;}
                     if(stop.WaitOne(350))break;

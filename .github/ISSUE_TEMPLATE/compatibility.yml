@@ -11,7 +11,7 @@ body:
     id: client
     attributes:
       label: 助手版本和 QQNT 核心版本
-      placeholder: 例如 1.5.0 和 9.9.38-55173，无法识别时请填未检测到
+      placeholder: 例如 1.5.1 和 9.9.38-55173，无法识别时请填未检测到
     validations:
       required: true
   - type: input

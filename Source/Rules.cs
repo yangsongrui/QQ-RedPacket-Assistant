@@ -47,14 +47,31 @@ internal static class Rules {
     static readonly Regex Risk=new Regex(@"支付密码|请输入密码|确认支付|立即支付|转账给|收款码|向他人付款|手机号验证|滑块验证|收银台|输入验证码|身份验证|人脸识别|安全验证|实名认证|塞钱进红包|塞钱|确认付款|开通服务|发红包|继续支付|添加银行卡|确认转账|付款码|输入金额|总金额|红包个数|银行卡号|交易密码|领取频繁|操作频繁|操作过于频繁|网络异常|账号异常|冻结|稍后再试|系统繁忙|风险提示|账号受限",RegexOptions.Compiled);
     static readonly Regex Marker=new Regex(@"^(?:\[|\【)?(?:QQ|群)?(?:拼手气|普通|语音口令|语音|文字口令|口令|专属|指定|画图|绘画|接龙|成语接龙|随机|个人|幸运)?红包(?:\]|】)?$",RegexOptions.Compiled);
     static readonly Regex Pre=new Regex(@"(?:^|[:：\s]|\[\d+\+?条\])(?:\[(?:QQ|群)?(?:拼手气|普通|语音口令|语音|文字口令|口令|专属|画图|接龙|成语接龙)?红包\]|【(?:QQ|群)?(?:拼手气|普通|语音|文字口令|口令|专属|画图|接龙)?红包】|(?:QQ|拼手气|普通|语音口令|语音|文字口令|口令|专属|画图|成语接龙|接龙)红包(?:$|[：: ]))",RegexOptions.Compiled);
+    // QQ can show the generic wallet marker and the actual type as separate
+    // labels. Only a complete label may override it, never a greeting keyword.
+    static readonly Regex Variant=new Regex(@"(?:^|[\[【\s：:])(?:QQ|群)?(?<name>语音口令|语音|朗读|文字口令|口令|暗号|画图|绘画|涂鸦|简笔画|成语接龙|接龙|特殊|任务|互动|答题|视频|表情|接力|游戏)红包(?=$|[\]】\s：:])",RegexOptions.Compiled);
+    static readonly Regex NonClaimControl=new Regex(@"(?:^|[ _-])(?:voice|audio|record|microphone|passphrase|kouling|secret|word[-_]btn|idiom|chain|draw|drawing|canvas|paint|answer|send|submit|reply)(?:$|[ _-])",RegexOptions.Compiled|RegexOptions.IgnoreCase);
+    static readonly Regex NonClaimPrompt=new Regex(@"^(?:(?:请说出|请朗读|请画出|请接龙|接龙|口令|暗号|题目)[：:]|(?:按住|长按|点击)(?:录音|说话|录制)$|发送$|提交$|回复$)",RegexOptions.Compiled);
+    internal static bool Ordinary(Kind k){return k==Kind.Common||k==Kind.Luck||k==Kind.Personal;}
+    internal static bool Unsupported(Kind k){return k==Kind.Other||k==Kind.Voice;}
+    static Kind WithVariant(Kind initial,string text){
+        var marker=Variant.Match(text);
+        if(!marker.Success)return initial;
+        Kind type=TypeOf(marker.Groups["name"].Value+"红包");
+        if(!Ordinary(initial)&&initial!=Kind.Other&&initial!=type)return Kind.Other;
+        for(marker=marker.NextMatch();marker.Success;marker=marker.NextMatch()){
+            if(TypeOf(marker.Groups["name"].Value+"红包")!=type)return Kind.Other;
+        }
+        return type;
+    }
     internal static Kind TypeOf(string s) {
         if(Regex.IsMatch(s,"语音|朗读|读出口令|说出口令|说口令"))return Kind.Voice;
         if(Regex.IsMatch(s,"接龙"))return Kind.Chain;
         if(Regex.IsMatch(s,"画图|绘画|涂鸦|简笔画"))return Kind.Draw;
-        if(Regex.IsMatch(s,"口令|文字暗号"))return Kind.Secret;
+        if(Regex.IsMatch(s,"口令|文字暗号|暗号红包"))return Kind.Secret;
         if(Regex.IsMatch(s,"专属|指定|定向"))return Kind.Personal;
-        if(Regex.IsMatch(s,"拼手气|随机红包"))return Kind.Luck;
-        if(Regex.IsMatch(s,"普通红包|QQ红包|群红包|个人红包|^红包$"))return Kind.Common;
+        if(Regex.IsMatch(s,"拼手气|随机红包|幸运红包"))return Kind.Luck;
+        if(Regex.IsMatch(s,@"普通红包|QQ红包|群红包|个人红包|^红包$|\[红包\]|【红包】"))return Kind.Common;
         return Kind.Other;
     }
     internal static bool IsMarker(string s){return Marker.IsMatch(s);}
@@ -82,8 +99,8 @@ internal static class Rules {
             if(n.All().Skip(1).Any(v=>v.Live && v.Has("lucky-money__bg")))continue;
             string[] words=n.All().Skip(1).Where(x=>x.Text.Length>0).Select(x=>x.Text).ToArray();
             string label=words.FirstOrDefault(s=>IsMarker(s))??words.FirstOrDefault(s=>s.EndsWith("红包")&&s.Length<=12)??n.Text.Split(' ').FirstOrDefault()??"";
-            var type=TypeOf(label);
             string meta=String.Join(" ",words);
+            var type=WithVariant(TypeOf(label),n.Text+" "+meta);
             bool done=End.IsMatch(n.Text+" "+meta)||n.Match(@"(?:expired|exhausted|has-received|opened|already-received|is-finished)");
             bool blocked=Dangerous(n.Text+" "+meta)||n.Match(@"payment|transfer|qrcode|captcha");
             bool mobile=IsMobile(n.Text+" "+meta);
@@ -134,7 +151,7 @@ internal static class Rules {
                 yield return new Preview{Page=p,Row=row,Type=seen.Type,Key=key,Stamp=seen.Stamp,Muted=seen.Muted,Recalled=true};
                 continue;
             }
-            yield return new Preview{Page=p,Row=row,Type=TypeOf(match.Value),Key=key,Stamp=key+"."+ShortKey(whole),Muted=row.All().Any(x=>x.Has("no-disturb-icon"))};
+            yield return new Preview{Page=p,Row=row,Type=WithVariant(TypeOf(match.Value),whole),Key=key,Stamp=key+"."+ShortKey(whole),Muted=row.All().Any(x=>x.Has("no-disturb-icon"))};
         }
     }
     internal static bool IsClose(Node n) { return n.Live&&(n.Has("lucky-money-close-icon")||n.Has("red-packet-close")||n.Has("lucky-money__close")); }
@@ -206,7 +223,15 @@ internal static class Rules {
             }
             if(Regex.IsMatch(t,@"^(?:发送接龙|提交接龙|接龙并领取|提交答案|提交画作|发送画作|提交绘画|发送语音口令|提交语音口令)$"))dlg.Submit=btn;
         }
-        if(open.Count==1)dlg.Open=open[0];
+        // A second action, an editor or a recording/sending control cannot be
+        // turned into a normal claim by a child or sibling labelled "领取".
+        if(open.Count==1&&Ordinary(dlg.Type)){
+            dlg.Type=WithVariant(dlg.Type,msg);
+            if(Ordinary(dlg.Type)&&dlg.Secret==null&&dlg.Submit==null&&dlg.Canvas==null&&dlg.TextBox==null&&
+                !dlg.Nodes.Any(n=>n.Role=="Edit"||NonClaimControl.IsMatch(n.Css)||NonClaimPrompt.IsMatch(n.Text.Trim())))
+                dlg.Open=open[0];
+            else if(Ordinary(dlg.Type))dlg.Type=Kind.Other;
+        }
         // A sender's greeting can contain a fake status. Do not count any window with a live open button.
         if(open.Count>0 || dlg.Secret!=null || dlg.TextBox!=null || dlg.Submit!=null || dlg.Canvas!=null || dlg.Mobile || dlg.Blocked)dlg.Claimed=false;
         dlg.State=dlg.Blocked?"安全或支付提示":dlg.Mobile?"QQ 提示需在手机端操作":dlg.Claimed?(wallet?"已显示到账提示 · QQ 钱包已入账":"已显示到账提示"):dlg.Done?"已领完、已领取或失效":"正在确认弹窗";
