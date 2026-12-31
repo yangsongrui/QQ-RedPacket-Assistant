@@ -9,23 +9,29 @@ permissions:
   contents: read
 
 jobs:
-  build-and-test:
+  windows-powershell:
+    name: Windows PowerShell 5.1
     runs-on: windows-latest
     timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix:
-        shell: [powershell, pwsh]
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
-      - name: Compile with .NET Framework csc
-        shell: ${{ matrix.shell }}
+      - name: Compile, run the offline suite and package
+        shell: powershell
         run: |
-          & .\Source\Build.ps1
+          & .\Package.ps1
           if (-not (Test-Path -LiteralPath .\Source\QQNative.exe -PathType Leaf)) { throw 'Missing executable' }
-      - name: Run synthetic tests without QQ or GUI
-        shell: ${{ matrix.shell }}
+  powershell-core:
+    name: PowerShell 7
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Compile, run the offline suite and package
+        shell: pwsh
         run: |
-          & .\RunSimulation.ps1 -Pure
+          & .\Package.ps1
+          if (-not (Test-Path -LiteralPath .\Source\QQNative.exe -PathType Leaf)) { throw 'Missing executable' }
