@@ -178,6 +178,7 @@ internal class Scanner {
 
     internal int Hidden,Faults,LastMs;
     internal bool ListReloading;
+    internal IntPtr ReloadingTray;
     internal string Build="未检测到",Folder="";
     internal string DiscoveryIssue="";
     internal bool Ambiguous;
@@ -243,7 +244,7 @@ internal class Scanner {
         }
     }
     internal List<Surface> Read(){
-        var sw=Stopwatch.StartNew();Refresh();Faults=0;ListReloading=false;
+        var sw=Stopwatch.StartNew();Refresh();Faults=0;ListReloading=false;ReloadingTray=IntPtr.Zero;
         var res=new List<Surface>();
         var handles=Win.Windows(Pids,out Hidden,Quiet,Protect);
         foreach(var h in dormant.Keys.Where(k=>!handles.Contains(k)).ToArray())dormant.Remove(h);
@@ -261,7 +262,13 @@ internal class Scanner {
                    !page.Tray&&(page.Chat||page.Recent||page.Elements.Any(Rules.IsClose))))res.Add(page);
                 // QQNT briefly withdraws every virtualized row on large jumps.
                 // Keep only a recently verified main window warm for another read.
-                else if(Protect&&Snapshot&&wasMain.ContainsKey(h)){ListReloading=true;dormant.Remove(h);}
+                else if(Protect&&Snapshot&&wasMain.ContainsKey(h)){
+                    ListReloading=true;dormant.Remove(h);
+                    // An empty but still identifiable tray window is evidence
+                    // of a transition, never a surface on which to act.
+                    if(page!=null&&page.Tray&&Win.TrayHidden(h))
+                        ReloadingTray=ReloadingTray==IntPtr.Zero?h:new IntPtr(-1);
+                }
                 else dormant[h]=watch.ElapsedMilliseconds+(Protect&&Snapshot?900:7000);
             } catch(Exception){Faults++;}
         }

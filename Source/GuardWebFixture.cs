@@ -327,7 +327,7 @@ function visit(){
                 passed&=current;if(current)ok++;
                 if(!current&&verbose)break;
             }
-            foreach(var name in new[]{"virtual","deep","folder","folderPacket","noFolder","passive","visible","userFolder","pause","unsafe","lateList","folderMotion","slowFolderPacket","disabledAtFolder"}){
+            foreach(var name in new[]{"virtual","deep","folder","folderPacket","noFolder","passive","visible","userFolder","pause","unsafe","lateList","folderMotion","slowFolderPacket","disabledAtFolder","delayedFolder","reloadingFolder","takeoverFolder"}){
                 bool current=await SweepCase(name);
                 passed&=current;if(current)ok++;
                 if(!current&&verbose)break;

@@ -483,6 +483,11 @@ internal sealed class FolderReturn {
 internal sealed class FolderVisit {
     enum Mode { Idle,Opening,Checking,Leaving,Finding,Confirm }
     Mode state;
+    // QQ in the tray may keep the old view or remove all of its rows for
+    // several seconds. Wait for the transition, never dispatch a second click.
+    const int TrayTransition=6500;
+    bool fromTray;
+    long resumeEntry;
     long until,lastEntry=-60000,lastCheck=-60000;
     string anchor="",topic="",lastStamp="",ownedPane="",ownedBack="";
     long missingSince=-1;
@@ -491,6 +496,10 @@ internal sealed class FolderVisit {
     double at;
     internal readonly PagePlan Inner=new PagePlan();
     internal bool Active{get{return state!=Mode.Idle;}}
+    internal bool SameDisplay(Surface p){return fromTray==p.Tray;}
+    internal bool WaitingForView(long now){
+        return fromTray&&now<until&&(state==Mode.Opening||state==Mode.Leaving);
+    }
     internal bool Nesting{get{return state==Mode.Opening||state==Mode.Checking||state==Mode.Leaving;}}
     internal void Cancel(){
         state=Mode.Idle;Inner.Reset();anchor=topic=ownedPane=ownedBack="";until=0;missingSince=-1;
@@ -509,7 +518,7 @@ internal sealed class FolderVisit {
         }
     }
     internal bool TryEnter(Surface p,long now,int round,bool beginning,double pos,WindowFlows flows,Func<bool> abort){
-        if(Active||now-lastEntry<2400||p.Permit.InQQ||p.Chat&&(anchor==""||ChatGuard.Key(anchor)!=ChatGuard.Topic(p))||
+        if(Active||now<resumeEntry||now-lastEntry<2400||p.Permit.InQQ||p.Chat&&(anchor==""||ChatGuard.Key(anchor)!=ChatGuard.Topic(p))||
            p.Chat&&ChatGuard.HasContent(p)||Folders.Inside(p))return false;
         var item=Folders.Header(p);if(item==null)return false;
         var stamp=Folders.Stamp(item);
@@ -519,16 +528,18 @@ internal sealed class FolderVisit {
             if(now-lastCheck<30000&&(round==lastRound||nearHead&&!beginning))return false;
         }
         lastEntry=now;
+        var call=Stopwatch.StartNew();
         if(!Folders.Invoke(p,FolderAction.Enter,stamp,abort,flows:flows))return false;
         lastStamp=stamp;lastCheck=now;lastRound=round;
-        state=Mode.Opening;until=now+2000;return true;
+        fromTray=p.Tray;
+        state=Mode.Opening;until=now+call.ElapsedMilliseconds+(fromTray?TrayTransition:2000);return true;
     }
-    internal void HoldEntry(long now){lastEntry=now;}
+    internal void HoldEntry(long now){lastEntry=now;resumeEntry=now+12000;}
     // Track the sublist on every complete scan, even when a packet or its
     // result owns the next action. Looking at identities never invokes Back.
     internal void Track(Surface p,long now,Action<string> log){
         if(state==Mode.Opening){
-            if(now>=until){Cancel();return;}
+            if(now>=until){Cancel();log("群助手切页超时，未自动返回。");return;}
             if(!Folders.CleanSublist(p))return;
             var back=Folders.Back(p);
             if(back==null)return;
@@ -541,7 +552,7 @@ internal sealed class FolderVisit {
         var sameBack=Folders.Back(p);
         var pane=ListScroll.Pane(p);
         if(sameBack==null||sameBack.Runtime!=ownedBack||pane!=null&&pane.Runtime!=ownedPane||
-           missingSince>=0&&now-missingSince>350){Cancel();return;}
+           missingSince>=0&&now-missingSince>350){Cancel();log("群助手控件发生变化，已放弃自动返回。");return;}
         if(!Folders.CleanSublist(p)){
             if(missingSince<0)missingSince=now;
             if(now>=until)Cancel();
@@ -551,8 +562,9 @@ internal sealed class FolderVisit {
     }
     internal bool Expired(long now){return state==Mode.Checking&&missingSince<0&&now>=until;}
     internal void Leave(Surface p,long now,Func<bool> abort,Action<string> log){
+        var call=Stopwatch.StartNew();
         if(Folders.Invoke(p,FolderAction.Back,"",abort)){
-            state=Mode.Leaving;until=now+1800;
+            state=Mode.Leaving;until=now+call.ElapsedMilliseconds+(fromTray?TrayTransition:1800);
         }else if(now>=until){Cancel();log("群助手返回控件已变化，已停止自动返回。");}
     }
     // A user-opened sublist is never auto-closed. Only an assistant-owned
@@ -582,6 +594,9 @@ internal sealed class FolderVisit {
             if(p.Chat||p.Selected!=""||anchor==""){
                 if(!returnReported&&anchor!=""&&ChatGuard.Topic(p)==ChatGuard.Key(anchor)){
                     log("群助手巡检结束，已核对原对话。");returnReported=true;
+                }
+                if(!returnReported&&anchor==""){
+                    log("群助手巡检结束，继续检查主列表。");returnReported=true;
                 }
                 Cancel();return true;
             }
@@ -654,14 +669,23 @@ internal sealed class RangeScan {
         log(sent?"已按你的指令请求返回主列表，不重复点击。":"当前页面无法核对，未重复请求返回。");
         pause=now+(sent?300:750);
     }
-    internal void Scan(List<Surface> pages,WindowFlows flows,long now){
+    internal void Scan(List<Surface> pages,WindowFlows flows,long now,IntPtr reloadingTray=default(IntPtr),bool unsafeGap=false){
         var t=flows.T;t.Wide=cfg.Priority;
         var request=manual.Begin(cfg,t,now);
         if(!t.Wide)return;
         var lists=pages.Where(x=>x.Permit!=null&&x.Permit.MainPriority).ToArray();
         if(lists.Length!=1){
             t.RangeState=lists.Length==0?"等待消息列表":"多个主窗口，暂停翻页";
-            if(lists.Length>1||folder.Active&&now-lastList>350)Clear();
+            if(lists.Length>1){Clear();return;}
+            if(folder.Active){
+                if(!unsafeGap&&cfg.Folders&&cfg.Sweep&&reloadingTray!=IntPtr.Zero&&reloadingTray==handle&&
+                   folder.WaitingForView(now)&&Win.Owner(handle)==pid&&Win.TrayHidden(handle)){
+                    t.RangeState="等待托盘会话列表加载";bar.Clear();return;
+                }
+                if(unsafeGap||!cfg.Folders||!cfg.Sweep||now-lastList>350){
+                    Clear();log("未能持续核对群助手所在窗口，已暂停自动返回。");
+                }
+            }
             return;
         }
         lastList=now;
@@ -671,7 +695,7 @@ internal sealed class RangeScan {
         }
         // User takeover invalidates folder ownership before any busy/pause
         // early return. Yielding must never trigger the normal auto-return.
-        if(folder.Active&&(p.Permit.InQQ||p.Permit.YieldInput||!cfg.Folders))Clear();
+        if(folder.Active&&(p.Permit.InQQ||p.Permit.YieldInput||!cfg.Folders||!folder.SameDisplay(p)))Clear();
         if(p.Permit.YieldInput){
             t.RangeState="正在使用 QQ，暂停翻页";return;
         }

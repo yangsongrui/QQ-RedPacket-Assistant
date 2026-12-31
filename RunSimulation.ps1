@@ -13,7 +13,7 @@ $groups=@(
 if (-not $Pure) {
     $groups+=@(
         @{Id='native'; Script='ChatFixture.ps1'; Pass='^PASS '; Count=10; Params=@{}},
-        @{Id='web'; Script='GuardWebFixture.ps1'; Pass='^PASS '; Count=54; Params=@{SdkRoot=$SdkRoot}},
+        @{Id='web'; Script='GuardWebFixture.ps1'; Pass='^PASS '; Count=57; Params=@{SdkRoot=$SdkRoot}},
         @{Id='controls'; Script='Fixture.ps1'; Pass='^PASS '; Count=10; Params=@{}},
         @{Id='tray'; Script='TrayFixture.ps1'; Pass='^PASS '; Count=12; Params=@{SdkRoot=$SdkRoot}}
     )

@@ -45,10 +45,30 @@ function openTest(){
 function dismissTest(){trace+='X';done=true;showChat(selected,false);draw(true);}
 function count(){return inside?9:scene==='virtual'?162:58;}
 function name(i){return inside?'子群'+i:'会话'+i;}
-function folder(i){return !inside&&i===24&&['folder','folderPacket','slowFolderPacket','noFolder','folderMotion','disabledAtFolder'].includes(scene);}
+function folder(i){return !inside&&i===24&&['folder','folderPacket','slowFolderPacket','noFolder','folderMotion','disabledAtFolder','delayedFolder','reloadingFolder','takeoverFolder'].includes(scene);}
 function packet(i){return !done&&((!inside&&i===48&&['deep','lateList'].includes(scene))||(inside&&i===6&&['folderPacket','slowFolderPacket'].includes(scene)));}
+let pendingFolder=null,enterMs=0,leaveMs=0,unexpectedMove=false;
+function switchFolder(on){
+ if(pendingFolder){trace+='!';return;}
+ trace+=on?'F':'B';
+ const dropRows=scene==='reloadingFolder'||scene==='takeoverFolder';
+ if(scene!=='delayedFolder'&&!dropRows){folderPage(on);return;}
+ pendingFolder={on,at:performance.now(),top:list.scrollTop,delay:dropRows?1100:on?2500:2200};
+ if(dropRows)dom.replaceChildren();
+}
+// Driven by the host's frame loop so that background timer coalescing
+// cannot turn a 2.5 s transition into a much longer unrelated stall.
+function advanceFolder(){
+ if(!pendingFolder)return;
+ const wait=pendingFolder,elapsed=performance.now()-wait.at;
+ if(wait.top!==list.scrollTop)unexpectedMove=true;
+ if(elapsed<wait.delay)return;
+ if(wait.on)enterMs=elapsed;else leaveMs=elapsed;
+ pendingFolder=null;folderPage(wait.on);
+}
 function clickItem(i){
- if(folder(i)){trace+='F';folderPage(true);return;}
+ if(pendingFolder){trace+='!';return;}
+ if(folder(i)){switchFolder(true);return;}
  if(packet(i)){trace+='R';showChat(name(i),true);}
  else if(!inside&&i===1){trace+='A';showChat(name(i),false);}
  else trace+='!';
@@ -75,10 +95,11 @@ function folderPage(on){
    setTimeout(()=>shadow.remove(),265);
  }
  inside=on;
- get('head').innerHTML=on?'<div role=group class=list-back onclick=""trace+=\x27B\x27;folderPage(false)""><span>返回</span></div><span>群助手</span>':'';
+ get('head').innerHTML=on?'<div role=group class=list-back onclick=""switchFolder(false)""><span>返回</span></div><span>群助手</span>':'';
  showChat('',false);dom.style.height=(42*count())+'px';list.scrollTop=0;draw(true);
 }
 function initSweep(test){
+ pendingFolder=null;enterMs=leaveMs=0;unexpectedMove=false;
  scene=test;trace='';done=false;folderPage(test==='userFolder');
  if(!inside)showChat('会话1',false);
  draw(true);
@@ -86,24 +107,54 @@ function initSweep(test){
 }
 let timer;
 list.addEventListener('scroll',()=>{
+ if(pendingFolder){if(pendingFolder.top!==list.scrollTop)unexpectedMove=true;return;}
  if(scene!=='lateList'){draw(false);return;}
  clearTimeout(timer);
  timer=setTimeout(()=>draw(false),230);
 });
 </script></body></html>";
 
-    async Task SweepFrame(ChatGuard guard,WindowFlows flow,RangeScan range,Stopwatch watch,bool frontMode,int i){
+    sealed class ReloadProbe {
+        internal string Pane;
+        internal long LastReady;
+        internal int Gaps,MissingFrames,RestoredFrames,PagesAtHandoff;
+        internal bool Empty,Takeover;
+    }
+    async Task SweepFrame(ChatGuard guard,WindowFlows flow,RangeScan range,Stopwatch watch,bool frontMode,int i,ReloadProbe reload=null){
         if(!LocalHidden())throw new Exception("Mock is no longer hidden");
         await Task.Run(()=>{
             var p=Scanner.ReadOne(browser,true);
-            if(p==null||p.Pid!=pid||p.H!=browser||!p.Recent||!p.Tray)throw new Exception("No synthetic list");
-            var pages=guard.Select(new List<Surface>{p},guard.MockFront(),frontMode,IntPtr.Zero,watch.ElapsedMilliseconds).Where(Win.CanRead).ToList();
+            if(p==null||p.Pid!=pid||p.H!=browser||!p.Tray||!p.Snapshot)throw new Exception("No synthetic window");
+            IntPtr reloadingTray=IntPtr.Zero;
+            if(reload!=null){
+                // Model the scanner's short-lived, previously verified main
+                // HWND hint without enumerating any real processes or windows.
+                var pane=p.Elements.Single(n=>n.Has("recent-contact-list"));
+                if(p.Recent){
+                    reload.Pane=pane.Runtime;reload.LastReady=watch.ElapsedMilliseconds;reload.Empty=false;
+                    if(reload.Gaps>0)reload.RestoredFrames++;
+                }else if(!String.IsNullOrEmpty(reload.Pane)&&reload.Pane==pane.Runtime&&
+                         watch.ElapsedMilliseconds-reload.LastReady<=4200&&LocalHidden()){
+                    reloadingTray=browser;
+                    if(!reload.Empty)reload.Gaps++;
+                    reload.Empty=true;reload.MissingFrames++;
+                }
+            }
+            if(!p.Recent&&reloadingTray==IntPtr.Zero)throw new Exception("Unexpected missing synthetic list");
+            var candidates=p.Recent?new List<Surface>{p}:new List<Surface>();
+            var pages=guard.Select(candidates,guard.MockFront(),frontMode,IntPtr.Zero,watch.ElapsedMilliseconds).Where(Win.CanRead).ToList();
             if(verbose&&i==5&&Folders.Inside(p)&&pages.Count==1){
                 var q=Scanner.ReadOne(browser);q.Permit=pages[0].Permit;
                 var link=q.Elements.FirstOrDefault(n=>n.Has("list-back"));
                 Console.WriteLine("test: valid="+Win.CanUse(q)+" inside="+Folders.Inside(q)+" chat="+q.Chat+" role="+link.Role+" clickable="+link.Clickable+" live="+link.Live+" title="+Folders.Title(link)+" pick="+(Folders.Pick(q,FolderAction.Back,"")!=null)+" resolved="+(TrayAction.Resolve(q,link)!=null)+" rect="+link.R);
             }
-            flow.Frame(pages,watch.ElapsedMilliseconds);range.Scan(pages,flow,watch.ElapsedMilliseconds);
+            flow.Frame(pages,watch.ElapsedMilliseconds);
+            // One unsafe frame must invalidate the visit, even if all later
+            // empty frames again match the previously verified tray window.
+            if(reloadingTray!=IntPtr.Zero&&reload.Takeover&&reload.MissingFrames==1){
+                reload.PagesAtHandoff=flow.T.Pages;
+                range.Scan(pages,flow,watch.ElapsedMilliseconds,IntPtr.Zero,true);
+            }else range.Scan(pages,flow,watch.ElapsedMilliseconds,reloadingTray);
             if(verbose)Console.WriteLine("n="+i+" rows="+flow.T.Rows+" seen="+flow.T.Seen+" rounds="+flow.T.Rounds+" status="+flow.T.RangeState);
         });
         await Task.Delay(63);
@@ -175,21 +226,38 @@ list.addEventListener('scroll',()=>{
         var range=new RangeScan(cfg,log);
         var watch=Stopwatch.StartNew();
         bool passive=new[]{"passive","userFolder","pause","unsafe"}.Contains(name);
-        int max=passive?4:90;
+        bool takeover=name=="takeoverFolder";
+        var reload=name=="reloadingFolder"||takeover?new ReloadProbe{Takeover=takeover}:null;
+        bool delayed=name=="delayedFolder"||reload!=null;
+        int max=passive?4:delayed?145:90;
         for(int i=0;i<max;i++){
-            await SweepFrame(guard,flow,range,watch,frontMode,i);
+            await SweepFrame(guard,flow,range,watch,frontMode,i,reload);
+            if(delayed)await Js("advanceFolder()");
+            if(takeover&&reload.RestoredFrames>=9)break;
             if(!passive&&flow.T.Rounds>0&&!flow.Occupied)break;
             if(guard.Interrupted)break;
         }
         var trace=(await Js("trace")).Trim('"');
         bool folderPacket=name=="folderPacket"||name=="slowFolderPacket";
-        bool simpleFolder=name=="folder"||name=="folderMotion"||name=="disabledAtFolder";
-        var expected=name=="deep"||name=="lateList"?"RCOX":simpleFolder?"FBA":folderPacket?"FRCOXBA":"";
+        bool simpleFolder=name=="folder"||name=="folderMotion"||name=="disabledAtFolder"||delayed&&!takeover;
+        var expected=name=="deep"||name=="lateList"?"RCOX":simpleFolder?"FBA":folderPacket?"FRCOXBA":takeover?"F":"";
         bool ok=trace==expected&&!guard.Interrupted&&LocalHidden()&&await Js("get('area').scrollTop===0")=="true";
         if(passive)ok&=flow.T.Pages==0&&await Js("list.scrollTop===0")=="true";
+        else if(takeover)ok&=flow.T.Rounds==0&&flow.T.Pages==reload.PagesAtHandoff&&flow.T.SeenFolders==9&&
+            await Js("inside&&selected===''&&list.scrollTop===0")=="true";
         else ok&=flow.T.Rounds>=1&&flow.T.Pages>=3;
         if(simpleFolder||folderPacket)ok&=flow.T.SeenFolders==9&&flow.T.LastSize==57&&await Js("!inside && selected==='会话1'")=="true";
         if(name=="disabledAtFolder")ok&=flow.T.Visited==0&&flow.T.Attempts==0;
+        if(delayed){
+            ok&=flow.T.Visited==0&&flow.T.Attempts==0&&(takeover||flow.T.Seen==66)&&
+                await Js("!unexpectedMove&&!pendingFolder")=="true";
+            if(takeover)ok&=reload.Gaps==1&&reload.MissingFrames>=2&&reload.RestoredFrames>=9&&await Js("enterMs>=1100&&leaveMs===0")=="true";
+            else if(reload!=null)ok&=reload.Gaps==2&&reload.MissingFrames>=2&&!reload.Empty&&await Js("enterMs>=1100&&leaveMs>=1100")=="true";
+            else ok&=await Js("enterMs>=2500&&leaveMs>=2200")=="true";
+            Console.WriteLine("  {0} enter_ms={1} leave_ms={2} missing_frames={3} gaps={4} moved_while_waiting={5}",
+                name,await Js("Math.round(enterMs)"),await Js("Math.round(leaveMs)"),reload==null?0:reload.MissingFrames,
+                reload==null?0:reload.Gaps,await Js("unexpectedMove"));
+        }
         if(name=="deep"||folderPacket||name=="lateList")ok&=flow.T.Confirmed==1&&flow.T.Visited==1;
         if(name=="slowFolderPacket")ok&=watch.ElapsedMilliseconds>=2100;
         if(name=="lateList")ok&=flow.T.Seen==58&&flow.T.LastSize==58;

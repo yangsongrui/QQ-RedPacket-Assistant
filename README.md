@@ -75,7 +75,7 @@
 | 开发入口 | 用途 |
 | --- | --- |
 | `.\Get-WebViewSDK.ps1` | 仅完整模拟需要。从 NuGet 获取固定版本 SDK 并核对包和文件的 SHA-256。 |
-| `.\RunSimulation.ps1` | 在 x64 Windows 交互式会话运行 577 项合成测试，需要 WebView2 Runtime 和上一步 SDK。 |
+| `.\RunSimulation.ps1` | 在 x64 Windows 交互式会话运行 580 项合成测试，需要 WebView2 Runtime 和上一步 SDK。 |
 | `.\MeasureSimulation.ps1` | 使用相同合成数据测量连续红包帧数、翻页次数与预览解析耗时。 |
 | `.\Package.ps1` | 重新构建，通过基础测试后只把 EXE、说明和许可证打入 `dist`，同时生成校验文件。 |
 | `.\Source\Build.ps1 -Diag` | 可选的本机只读诊断，会读取正在运行的 QQ。正常构建、自动测试和 CI 都不执行此项。 |

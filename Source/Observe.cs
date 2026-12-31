@@ -91,8 +91,10 @@ internal sealed class Observer {
                     if(wake!=null)wake.Watch(pages);
                     flow.T.Build=scan.Build;flow.T.ScanMs=scan.LastMs;
                     flow.Frame(pages,meter.ElapsedMilliseconds);
-                    if(!opt.Stopped()&&opt.Priority&&guard!=null&&!guard.Interrupted)
-                        sweep.Scan(pages,flow,meter.ElapsedMilliseconds);
+                    if(!opt.Stopped()&&opt.Priority&&guard!=null&&!guard.Interrupted){
+                        bool unsafeGap=qqActive||front==IntPtr.Zero||scan.Faults!=0;
+                        sweep.Scan(pages,flow,meter.ElapsedMilliseconds,unsafeGap?IntPtr.Zero:scan.ReloadingTray,unsafeGap);
+                    }
                     if(guard!=null&&guard.Interrupted){
                         flow.T.Status="检测到焦点转移，已停止";Log("焦点转到后台目标窗口，已停止所有操作。请确认窗口状态后再启动。");
                         break;
