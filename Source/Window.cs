@@ -54,7 +54,7 @@ internal class Surface {
     internal Dictionary<string,RecentMarker> Markers;
     internal bool Silent {get{return Tray||Permit!=null;}}
     internal bool NoSend {get{return Permit!=null&&Permit.NoSend;}}
-    internal Surface WithPermit(ChatPermit permit){var copy=(Surface)MemberwiseClone();copy.Permit=permit;return copy;}
+    internal Surface WithPermit(ChatPermit permit){var copy=(Surface)MemberwiseClone();copy.Permit=permit;copy.snapshotRows=null;return copy;}
     internal Surface(Node root) {
         Root=root;Elements=root.All().ToList();
         Chat=Elements.Any(n=>n.Has("message")||n.Has("chat-func-bar")||n.Has("chat-input-area"));
@@ -68,7 +68,22 @@ internal class Surface {
             !n.R.IsEmpty && n.Runtime.Length>0;
     }
     internal bool Available(Node n){return n!=null&&(n.Live||BufferedRow(n));}
-    internal IEnumerable<Node> Rows {get {return Elements.Where(n=>n.Has("recent-contact-item")&&Available(n));}}
+    Node[] snapshotRows;
+    ChatPermit rowPermission;
+    bool rowsInTray;
+    internal IEnumerable<Node> Rows {
+        get {
+            // Read-only snapshots are immutable for the lifetime of a scan.
+            // A newly issued permit can make buffered rows available. Never
+            // cache a live control or reuse row bindings across snapshots.
+            if(!Snapshot)return Elements.Where(n=>n.Has("recent-contact-item")&&Available(n));
+            if(snapshotRows==null||rowPermission!=Permit||rowsInTray!=Tray){
+                rowPermission=Permit;rowsInTray=Tray;
+                snapshotRows=Elements.Where(n=>n.Has("recent-contact-item")&&Available(n)).ToArray();
+            }
+            return snapshotRows;
+        }
+    }
     internal string Selected {
         get {
             if(Permit!=null&&Permit.Detached)return H.ToInt64()+"."+Permit.Topic;
@@ -98,6 +113,10 @@ internal class Win {
     [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LastInput value);
     internal static bool RecentInput {
         get {var x=new LastInput{cbSize=8};return GetLastInputInfo(ref x)&&unchecked((uint)Environment.TickCount-x.tick)<1800;}
+    }
+    internal static bool InputWithin(uint ms) {
+        var x=new LastInput{cbSize=8};
+        return !GetLastInputInfo(ref x)||unchecked((uint)Environment.TickCount-x.tick)<ms;
     }
     [DllImport("user32.dll")] static extern bool EnumWindows(Callback callback,IntPtr data);
     [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr h,uint a,out int val,int size);
@@ -138,13 +157,14 @@ internal class Win {
         if(!s.Tray)return OnScreen(s.H);
         return TrayHidden(s.H)&&s.Recent&&(s.Permit!=null||Owner(GetForegroundWindow())!=s.Pid);
     }
-    internal static List<IntPtr> Windows(HashSet<int> pids,out int minimized,bool tray) {
+    internal static List<IntPtr> Windows(HashSet<int> pids,out int minimized,bool tray,bool includeVisible) {
         var list=new List<IntPtr>();int count=0;
+        if(pids.Count==0){minimized=0;return list;}
         EnumWindows(delegate(IntPtr h,IntPtr arg){
             if(!pids.Contains(Owner(h)))return true;
             string cls=Class(h);if(!cls.StartsWith("Chrome_WidgetWin_")&&!cls.StartsWith("QQ"))return true;
             if(tray){
-                if(cls=="Chrome_WidgetWin_1" && TrayHidden(h))list.Add(h);
+                if(cls=="Chrome_WidgetWin_1" && (TrayHidden(h)||includeVisible&&OnScreen(h)))list.Add(h);
                 else if(IsIconic(h))count++;
             }else if(IsWindowVisible(h)){if(OnScreen(h))list.Add(h);else count++;}
             return true;
@@ -225,10 +245,7 @@ internal class Scanner {
     internal List<Surface> Read(){
         var sw=Stopwatch.StartNew();Refresh();Faults=0;ListReloading=false;
         var res=new List<Surface>();
-        var handles=Win.Windows(Pids,out Hidden,Quiet);
-        if(Protect){
-            int extra;handles.AddRange(Win.Windows(Pids,out extra,false).Where(h=>Win.Class(h)=="Chrome_WidgetWin_1"));
-        }
+        var handles=Win.Windows(Pids,out Hidden,Quiet,Protect);
         foreach(var h in dormant.Keys.Where(k=>!handles.Contains(k)).ToArray())dormant.Remove(h);
         foreach(var h in wasMain.Keys.Where(k=>!handles.Contains(k)||watch.ElapsedMilliseconds>wasMain[k]).ToArray())wasMain.Remove(h);
         foreach(var h in handles){
@@ -252,11 +269,16 @@ internal class Scanner {
         LastMs=(int)sw.ElapsedMilliseconds;
         return res;
     }
+    [ThreadStatic] static CacheRequest snapshotRequest;
+    [ThreadStatic] static CacheRequest liveRequest;
     static CacheRequest Cache(bool snapshot) {
+        var saved=snapshot?snapshotRequest:liveRequest;
+        if(saved!=null)return saved;
         var c=new CacheRequest{TreeScope=Scope.Subtree,TreeFilter=Automation.ControlViewCondition,
             AutomationElementMode=snapshot?AutomationElementMode.None:AutomationElementMode.Full};
         foreach(var prop in new[]{UI.NameProperty,UI.ControlTypeProperty,UI.ClassNameProperty,UI.AutomationIdProperty,UI.IsEnabledProperty,
             UI.BoundingRectangleProperty,UI.IsOffscreenProperty,UI.HasKeyboardFocusProperty,UI.IsInvokePatternAvailableProperty,UI.IsValuePatternAvailableProperty,UI.IsPasswordProperty,UI.RuntimeIdProperty})c.Add(prop);
+        if(snapshot)snapshotRequest=c;else liveRequest=c;
         return c;
     }
     internal static Surface ReadOne(IntPtr h,bool snapshot=false){
@@ -273,16 +295,18 @@ internal class Scanner {
     static Node Make(UI a,int depth,bool snapshot){
         var b=a.Cached;
         var role=b.ControlType.ProgrammaticName.Substring(12);
-        string name=(b.IsPassword||role=="Document"||role=="Window"||role=="Edit")?"":(b.Name??"");
+        bool password=b.IsPassword,offscreen=b.IsOffscreen,allowed=b.IsEnabled&&!password;
+        string name=(password||role=="Document"||role=="Window"||role=="Edit")?"":(b.Name??"");
         if(name.Length>200)name=name.Substring(0,200);
         var n=new Node(b.ClassName,name,role,(bool)a.GetCachedPropertyValue(UI.IsInvokePatternAvailableProperty)){
             El=snapshot?null:a,R=Win.Bounds(b.BoundingRectangle),Id=b.AutomationId??"",Focus=b.HasKeyboardFocus,
-            Live=!b.IsOffscreen && b.IsEnabled && !b.IsPassword,Offscreen=b.IsOffscreen&&b.IsEnabled&&!b.IsPassword,
+            Live=!offscreen&&allowed,Offscreen=offscreen&&allowed,
             CanSet=(bool)a.GetCachedPropertyValue(UI.IsValuePatternAvailableProperty)
         };
         var ids=a.GetCachedPropertyValue(UI.RuntimeIdProperty) as int[];
         n.Runtime=ids==null?"":String.Join(".",ids);
-        if(!b.IsPassword && depth<64 && a.CachedChildren!=null)foreach(UI ch in a.CachedChildren)n.Add(Make(ch,depth+1,snapshot));
+        var children=!password&&depth<64?a.CachedChildren:null;
+        if(children!=null)foreach(UI ch in children)n.Add(Make(ch,depth+1,snapshot));
         return n;
     }
 }

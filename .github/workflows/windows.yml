@@ -21,6 +21,7 @@ jobs:
         shell: powershell
         run: |
           & .\Package.ps1
+          & .\MeasureSimulation.ps1
           if (-not (Test-Path -LiteralPath .\Source\QQNative.exe -PathType Leaf)) { throw 'Missing executable' }
   powershell-core:
     name: PowerShell 7
@@ -34,4 +35,5 @@ jobs:
         shell: pwsh
         run: |
           & .\Package.ps1
+          & .\MeasureSimulation.ps1
           if (-not (Test-Path -LiteralPath .\Source\QQNative.exe -PathType Leaf)) { throw 'Missing executable' }

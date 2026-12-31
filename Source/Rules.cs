@@ -23,8 +23,11 @@ internal sealed class RecentMarker {
     internal string Title,Runtime,Stamp;
     internal Kind Type;internal bool Muted;
     internal long Seen;
-    internal int Tick;
-    internal bool Expired(long now){return now<Seen||now-Seen>4000||unchecked((uint)(Environment.TickCount-Tick))>4000;}
+    internal int Tick,Lifetime=4000;
+    internal bool Expired(long now){
+        int limit=Lifetime==12000?12000:4000;
+        return now<Seen||now-Seen>limit||unchecked((uint)(Environment.TickCount-Tick))>(uint)limit;
+    }
 }
 internal sealed class Popup {
     internal Surface Page; internal Node Close,Open,Secret,TextBox,Submit,Canvas;
@@ -95,27 +98,42 @@ internal static class Rules {
         return title==null?"":p.H.ToInt64()+"."+ShortKey(title.Text);
     }
     internal static IEnumerable<Preview> Previews(Surface p){
+        Dictionary<string,int> counts=null;
+        bool mayRecall=p.Markers!=null&&p.Markers.Count>0&&p.Permit!=null&&p.Permit.MainPriority;
         foreach(var row in p.Rows){
-            if(!ChatGuard.RowPermitted(p,row))continue;
+            if(!row.Clickable)continue;
             var texts=row.All().Where(n=>n.Role=="Text"&&n.Text.Length>0).ToArray();
-            if(texts.Length<2 || !row.Clickable)continue;
+            if(texts.Length<2)continue;
             Node title=texts[0];
             if(title.Text=="群助手"||title.Text=="折叠的群聊"||title.Text=="群聊助手")continue;
+            Match match=null;
+            for(int i=1;i<texts.Length;i++){
+                if(!texts[i].Text.Contains("红包"))continue;
+                var m=Pre.Match(texts[i].Text);
+                if(m.Success){match=m;break;}
+            }
+            if(match==null&&!mayRecall||!ChatGuard.RowPermitted(p,row))continue;
             var whole=String.Join(" ",texts.Skip(1).Select(x=>x.Text));
-            var match=texts.Skip(1).Select(x=>Pre.Match(x.Text)).FirstOrDefault(m=>m.Success);
-            bool mayRecall=p.Markers!=null&&p.Markers.Count>0&&p.Permit!=null&&p.Permit.MainPriority;
-            if(match==null&&!mayRecall||End.IsMatch(whole)||IsMobile(whole)||Risk.IsMatch(whole))continue;
+            if(End.IsMatch(whole)||IsMobile(whole)||Risk.IsMatch(whole))continue;
             if(row.Parents().Any(v=>v.Has("chat-msg-area")))continue;
             string key=RowKey(p,row);
+            if(counts==null){
+                counts=new Dictionary<string,int>();
+                foreach(var item in p.Rows){
+                    string id=RowKey(p,item);int frequency;
+                    counts.TryGetValue(id,out frequency);counts[id]=frequency+1;
+                }
+            }
+            int matches;
+            if(!counts.TryGetValue(key,out matches)||matches!=1)continue;
             if(match==null){
                 RecentMarker seen;
                 if(!p.Markers.TryGetValue(key,out seen)||seen.Expired(seen.Seen)||seen.Title!=title.Text||
                    seen.Runtime!=row.Runtime||String.IsNullOrEmpty(row.Runtime)||row.Has("recent-contact-item--selected")||
-                   Dangerous(whole)||p.Rows.Count(x=>RowKey(p,x)==key)!=1)continue;
+                   Dangerous(whole))continue;
                 yield return new Preview{Page=p,Row=row,Type=seen.Type,Key=key,Stamp=seen.Stamp,Muted=seen.Muted,Recalled=true};
                 continue;
             }
-            if(p.Rows.Count(x=>RowKey(p,x)==key)!=1)continue;
             yield return new Preview{Page=p,Row=row,Type=TypeOf(match.Value),Key=key,Stamp=key+"."+ShortKey(whole),Muted=row.All().Any(x=>x.Has("no-disturb-icon"))};
         }
     }

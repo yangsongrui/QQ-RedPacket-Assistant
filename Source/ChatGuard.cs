@@ -11,12 +11,16 @@ internal sealed class ChatPermit {
     internal ChatGuard Guard;
     internal IntPtr Target,Front;
     internal int ProcessId;
-    internal bool Detached,InQQ,MainPriority,HasInput;
+    internal bool Detached,InQQ,MainPriority,HasInput,YieldInput;
     internal string Topic,FrontTopic;
     internal Node FrontTitle;
     internal HashSet<string> Reserved;
     internal bool NoSend {get{return Detached||(MainPriority?HasInput:InQQ);}}
+    internal bool BlockedNow(Surface page){
+        return YieldInput||MainPriority&&Guard!=null&&Guard.ForegroundBusy(page,InQQ);
+    }
     internal bool CanRoute(Operation op) {
+        if(YieldInput)return false;
         if(op==Operation.DismissCredit)return MainPriority&&!InQQ&&!Detached;
         if(Detached)return op==Operation.Card||op==Operation.Open||op==Operation.Close;
         return op==Operation.Card||op==Operation.Session||op==Operation.Open||op==Operation.Close||
@@ -53,6 +57,7 @@ internal sealed class ChatGuard {
     readonly Dictionary<IntPtr,Stable> stable=new Dictionary<IntPtr,Stable>();
     internal int ProtectedCount,BackgroundCount,TrayCount,Deferred;
     internal bool ForegroundQQ,Priority;
+    internal int InputMode;
     internal bool Interrupted {get;private set;}
     IntPtr lastTarget;
     uint lastOperation;
@@ -99,6 +104,25 @@ internal sealed class ChatGuard {
         var editors=p.Elements.Where(n=>n.Live&&Editor(n)).ToList();
         if(editors.Count!=1)return true;
         return ContainsDraft(p,editors[0]);
+    }
+    // This is a local, read-only gate. There are no key listeners and the
+    // last-input timestamp is only relevant while QQ is in the foreground.
+    internal static bool ShouldYield(int mode,bool inQQ,bool held,bool active,bool composing){
+        if(!inQQ||mode==0)return false;
+        return mode!=1||held||active||composing;
+    }
+    internal static bool Editing(Surface p){
+        return p==null||p.Elements.Any(n=>n.Has("is-composing")||n.Has("ProseMirror-composition")||
+            n.Has("composition")||n.Has("is-editing")||n.Live&&!MessageNode(n)&&
+            (n.Role=="Edit"&&n.Focus||Editor(n)&&ContainsDraft(p,n)));
+    }
+    internal bool ForegroundBusy(Surface page,bool inQQ){
+        if(!inQQ||InputMode==0)return false;
+        if(InputMode!=1)return true;
+        var input=new InputInfo{Size=Marshal.SizeOf(typeof(InputInfo))};
+        bool held=Win.MouseBusy||!GetGUIThreadInfo(0,ref input)||input.Capture!=IntPtr.Zero||
+            input.MoveSize!=IntPtr.Zero||input.MenuOwner!=IntPtr.Zero;
+        return ShouldYield(InputMode,inQQ,held,Win.InputWithin(900),Editing(page));
     }
     internal static bool HasDraft(Surface p){
         if(p.Elements.Any(n=>n.Focus&&n.Role!="Document"&&n.Role!="Pane"&&n.Role!="Window"&&
@@ -176,7 +200,8 @@ internal sealed class ChatGuard {
                 if(now-prior.Since<1000)continue;
             }
             var permit=new ChatPermit{Guard=this,Target=p.H,Front=front,ProcessId=p.Pid,Topic=name,
-                MainPriority=fast,HasInput=fast&&HasContent(p),FrontTopic=frontTopic,FrontTitle=frontTitle,
+                MainPriority=fast,HasInput=fast&&HasContent(p),YieldInput=fast&&ForegroundBusy(p,qqInFront),
+                FrontTopic=frontTopic,FrontTitle=frontTitle,
                 InQQ=qqInFront,Detached=independent,Reserved=fast?new HashSet<string>():reserved};
             output.Add(p.WithPermit(permit));
             if(independent)BackgroundCount++;else if(tray)TrayCount++;
@@ -214,7 +239,8 @@ internal sealed class ChatGuard {
             if(page.Snapshot||Interrupted||front==IntPtr.Zero||front!=permit.Front||!IsWindowEnabled(page.H))return false;
             if(Win.Owner(page.H)!=permit.ProcessId||!Win.IsWindow(page.H))return false;
             if(permit.MainPriority) {
-                if(!Priority||!MainList(page)||NonChat(page)||Topic(page)!=permit.Topic)return false;
+                if(!Priority||permit.BlockedNow(page)||
+                   !MainList(page)||NonChat(page)||Topic(page)!=permit.Topic)return false;
                 if(page.Tray?!Win.TrayHidden(page.H):!Win.OnScreen(page.H))return false;
                 return permit.Topic.Length==0||TitleMatches(TitleNode(page),permit.Topic);
             }

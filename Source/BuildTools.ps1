@@ -29,7 +29,7 @@ function Invoke-AssistantCompile {
     }
     $core = @(
         'Window.cs','ChatGuard.cs','TrayAction.cs','Rules.cs','Actions.cs','Puzzles.cs',
-        'Sweep.cs','Observe.cs','Runner.cs'
+        'Sweep.cs','Observe.cs','Runner.cs','Wake.cs'
     )
     $flags = @('/nologo','/optimize+','/codepage:65001','/utf8output',"/main:$EntryPoint")
     if ($Application) {

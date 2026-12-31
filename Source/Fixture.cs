@@ -44,6 +44,32 @@ internal class Fixture {
     static string[] scenarios={"普通","口令","验证","免打扰","已结束","只观察","普通文字"};
     static volatile string mode;
     static bool complete=true;
+#if WAKE_FIXTURE
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    static extern void NotifyWinEvent(uint type,IntPtr h,int kind,int child);
+    static void CheckWake(int pid){
+        using(var stop=new ManualResetEvent(false))
+        using(var wake=new WindowWake(stop)){
+            var page=new Surface(new Node("","", "Window",false)){Pid=pid,H=handle,Snapshot=true};
+            wake.Watch(new[]{page});
+            if(wake.Listening)throw new Exception("Unverified target");
+            page.Permit=new ChatPermit{Target=handle,ProcessId=pid,MainPriority=true};
+            wake.Watch(new[]{page});
+            if(!SpinWait.SpinUntil(()=>wake.Listening,2000))throw new Exception("Window event subscription");
+            Console.WriteLine("PASS verified window subscription");
+            var timer=System.Diagnostics.Stopwatch.StartNew();
+            NotifyWinEvent(0x800c,handle,-4,0);
+            bool stopped=wake.Wait(1200,6);
+            if(stopped||timer.ElapsedMilliseconds>=1100)throw new Exception("Mock event did not wake reader");
+            Console.WriteLine("PASS event woke reader in "+timer.ElapsedMilliseconds+" ms without any control action");
+            wake.Watch(new Surface[0]);
+            if(!SpinWait.SpinUntil(()=>!wake.Listening,2000))throw new Exception("Stale subscription");
+            stop.Set();
+            if(!wake.Wait(1200,10))throw new Exception("Stop did not cancel wait");
+            Console.WriteLine("PASS listener detached and stop honored");
+        }
+    }
+#endif
     static void Setup(string label) {
         mode=label;trace="";
         root.Children.Clear();
@@ -88,6 +114,9 @@ internal class Fixture {
         try{
             int pid=System.Diagnostics.Process.GetCurrentProcess().Id;
             if(handle==IntPtr.Zero||Win.Owner(handle)!=pid)throw new Exception("Unexpected window");
+#if WAKE_FIXTURE
+            CheckWake(pid);
+#endif
             foreach(string label in scenarios){
                 ui.Dispatcher.Invoke(new Action(delegate{Setup(label);}));
                 Thread.Sleep(140);

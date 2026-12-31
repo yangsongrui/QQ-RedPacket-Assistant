@@ -25,21 +25,34 @@ internal sealed class Observer {
     }
     internal static int Delay(bool priority,bool guarded,bool quiet,int windows,bool busy,int scanMs,long elapsed){
         if(priority){
-            int target=windows==0?260:busy?42:Math.Max(85,Math.Min(750,scanMs*3/2));
-            return (int)Math.Max(busy?6:16,target-elapsed);
+            // Keep slow renderers responsive to the user. Fast clients can run
+            // shorter cycles, including while the virtual list re-materializes.
+            if(windows==0)return (int)Math.Max(24,220-elapsed);
+            int target=busy?26:Math.Max(56,scanMs+Math.Max(14,Math.Min(450,scanMs*2/5)));
+            return (int)Math.Max(busy?6:12,target-elapsed);
         }
         long interval=windows==0?(guarded?620:950):busy?105:quiet?350:280;
         if(guarded&&!busy)interval=Math.Max(interval,Math.Min(1800,4L*scanMs));
         return (int)Math.Max(55,interval-elapsed);
     }
+    internal static int MinimumDelay(bool busy,int scanMs,long elapsed){
+        if(busy)return 6;
+        if(scanMs>=100)return Math.Min(450,scanMs*2/5);
+        return (int)Math.Max(Math.Max(10,scanMs/3),34-elapsed);
+    }
     void Loop(){
         var meter=Stopwatch.StartNew();
         var scan=new Scanner(opt.Quiet,opt.Protect,true);
-        var guard=scan.Protect?new ChatGuard{Priority=opt.Priority}:null;
+        var guard=scan.Protect?new ChatGuard{Priority=opt.Priority,InputMode=opt.InputMode}:null;
         var flow=new WindowFlows(opt,new DesktopActions(opt.Stopped),delegate(string s){if(!opt.Stopped())Log(s);});
         var sweep=new RangeScan(opt,delegate(string s){if(!opt.Stopped())Log(s);});
         long last=-1000,problem=-30000,slow=-30000,previous=-1;
+        WindowWake wake=null;
+        bool yielding=false;
         try {
+            if(opt.Priority&&!opt.ObserveOnly&&guard!=null){
+                try{wake=new WindowWake(stop);}catch(Exception){/* Timed scanning is always available. */}
+            }
             while(!opt.Stopped()){
                 long start=meter.ElapsedMilliseconds;
                 if(previous>=0)flow.T.PeriodMs=(int)Math.Min(99999,start-previous);
@@ -65,6 +78,8 @@ internal sealed class Observer {
                         flow.T.Separate=pages.Count(p=>p.Permit.Detached);flow.T.TrayReady=pages.Count(p=>p.Tray);
                     }else if(qqActive)pages.Clear();
                     else if(opt.Quiet)pages.RemoveAll(p=>!Win.CanRead(p));
+                    yielding=pages.Any(p=>p.Permit!=null&&p.Permit.YieldInput);
+                    if(wake!=null)wake.Watch(pages);
                     flow.T.Build=scan.Build;flow.T.ScanMs=scan.LastMs;
                     flow.Frame(pages,meter.ElapsedMilliseconds);
                     if(!opt.Stopped()&&opt.Priority&&guard!=null&&!guard.Interrupted)
@@ -84,15 +99,24 @@ internal sealed class Observer {
                     if(scan.LastMs>800&&start-slow>30000){Log("当前 QQ 界面响应较慢，可能漏掉快速刷过的预览。");slow=start;}
                     if(start-last>(flow.Occupied?120:420)){OnFrame(flow.T.Copy());last=start;}
                 }catch(Exception){
+                    // A partial scan cannot authorize a new command.
                     if(opt.Quiet)flow.Pause(meter.ElapsedMilliseconds);
                     if(start-problem>12000){Log("界面正在变化，本次不操作。");problem=start;}
                     if(stop.WaitOne(350))break;
                 }
                 int polling=opt.Priority&&scan.ListReloading?Math.Max(1,flow.T.Windows):flow.T.Windows;
-                if(stop.WaitOne(Delay(opt.Priority,guard!=null,opt.Quiet,polling,flow.Occupied,
-                    scan.LastMs,meter.ElapsedMilliseconds-start)))break;
+                bool busy=flow.Occupied;
+                long elapsed=meter.ElapsedMilliseconds-start;
+                int delay=Delay(opt.Priority,guard!=null,opt.Quiet,polling,busy,scan.LastMs,elapsed);
+                if(yielding)delay=Math.Max(delay,(int)Math.Max(16,100-elapsed));
+                if(wake==null||polling==0||yielding||opt.ObserveOnly){
+                    if(stop.WaitOne(delay))break;
+                }else if(wake.Wait(delay,MinimumDelay(busy,scan.LastMs,elapsed)))break;
             }
-        }finally{OnFrame(flow.T.Copy());flow.End();Stopped();}
+        }finally{
+            if(wake!=null)wake.Dispose();
+            flow.End();OnFrame(flow.T.Copy());Stopped();
+        }
     }
 }
 }

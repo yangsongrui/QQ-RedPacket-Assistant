@@ -5,7 +5,7 @@ param(
 )
 $ErrorActionPreference='Stop'
 . (Join-Path $PSScriptRoot 'BuildTools.ps1')
-$extra = @('Form.cs','Compatibility.cs')
+$extra = @('Form.cs','Compatibility.cs','Settings.cs')
 if ($Tests) {
     Invoke-AssistantCompile -EntryPoint QQNative.Tests -OutputFile Verify.exe -ExtraSources ($extra+'Tests.cs')
     Invoke-AssistantTest -File Verify.exe
