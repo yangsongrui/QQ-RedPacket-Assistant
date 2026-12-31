@@ -1,0 +1,49 @@
+name: 兼容性反馈
+description: 反馈 QQ 识别、界面缩放、托盘或巡检问题
+title: "[兼容] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        请先停止自动运行，再点「兼容检查」。只填写汇总结果，不要粘贴完整日志或真实聊天截图。
+        误发、付款或隐私问题请通过安全报告私下反馈。
+  - type: input
+    id: client
+    attributes:
+      label: 助手版本和 QQNT 核心版本
+      placeholder: 例如 1.4.0 和 9.9.38-55173，无法识别时请填未检测到
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows 版本、架构、缩放和 .NET Framework
+      placeholder: 例如 Windows 11 x64，150%，.NET Framework 4.8.1
+    validations:
+      required: true
+  - type: dropdown
+    id: state
+    attributes:
+      label: 问题出现时 QQ 的状态
+      options:
+        - 展开并在前台
+        - 展开并在后台
+        - 收进系统托盘
+        - 最小化到任务栏
+        - 其他或无法启动
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 所选模式、复现步骤、兼容检查结果与预期行为
+      description: 请使用合成名称，去掉所有用户目录、群名、账号、金额和口令。
+    validations:
+      required: true
+  - type: checkboxes
+    id: safe
+    attributes:
+      label: 隐私确认
+      options:
+        - label: 我已删除私密信息和真实聊天内容。
+          required: true

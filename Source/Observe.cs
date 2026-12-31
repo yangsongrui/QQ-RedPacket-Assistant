@@ -1,0 +1,98 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Linq;
+using System.Threading;
+namespace QQNative {
+internal sealed class Observer {
+    readonly ManualResetEvent stop = new ManualResetEvent(false);
+    readonly Options opt;
+    internal Action<string> Log;
+    internal Action<Totals> OnFrame;
+    internal Action Stopped;
+    internal Observer(Options o){opt=o;opt.Stopped=delegate{return stop.WaitOne(0);};}
+    internal void Start(){
+        var thread=new Thread(Loop){Name="QQ native UI reader",IsBackground=true};
+        thread.SetApartmentState(ApartmentState.MTA);thread.Start();
+    }
+    internal void Stop(){stop.Set();}
+    internal void RequestReceiptDismissal(string key){
+        if(!opt.ObserveOnly&&!opt.Stopped()&&opt.Priority&&opt.Quiet&&opt.Protect&&key!=null)
+            Interlocked.Exchange(ref opt.DismissRequest,key);
+    }
+    internal void SetSweep(bool enabled,bool always,bool folder){
+        opt.SweepVisible=always;opt.Folders=folder;opt.Sweep=enabled;
+    }
+    internal static int Delay(bool priority,bool guarded,bool quiet,int windows,bool busy,int scanMs,long elapsed){
+        if(priority){
+            int target=windows==0?260:busy?42:Math.Max(85,Math.Min(750,scanMs*3/2));
+            return (int)Math.Max(busy?6:16,target-elapsed);
+        }
+        long interval=windows==0?(guarded?620:950):busy?105:quiet?350:280;
+        if(guarded&&!busy)interval=Math.Max(interval,Math.Min(1800,4L*scanMs));
+        return (int)Math.Max(55,interval-elapsed);
+    }
+    void Loop(){
+        var meter=Stopwatch.StartNew();
+        var scan=new Scanner(opt.Quiet,opt.Protect,true);
+        var guard=scan.Protect?new ChatGuard{Priority=opt.Priority}:null;
+        var flow=new WindowFlows(opt,new DesktopActions(opt.Stopped),delegate(string s){if(!opt.Stopped())Log(s);});
+        var sweep=new RangeScan(opt,delegate(string s){if(!opt.Stopped())Log(s);});
+        long last=-1000,problem=-30000,slow=-30000,previous=-1;
+        try {
+            while(!opt.Stopped()){
+                long start=meter.ElapsedMilliseconds;
+                if(previous>=0)flow.T.PeriodMs=(int)Math.Min(99999,start-previous);
+                previous=start;
+                try{
+                    var pages=scan.Read();
+                    if(opt.Stopped())break;
+                    if(scan.Ambiguous){
+                        flow.T.Status=scan.DiscoveryIssue;
+                        Log(scan.DiscoveryIssue+" 已停止本次运行。");
+                        break;
+                    }
+                    var front=Win.GetForegroundWindow();
+                    bool qqActive=opt.Quiet&&scan.Pids.Contains(Win.Owner(front));
+                    if(guard!=null){
+                        if(scan.Faults!=0){
+                            if(opt.Priority)pages.RemoveAll(p=>!ChatGuard.Main(p));
+                            else pages.Clear();
+                        }
+                        pages=guard.Select(pages,front,qqActive,ChatGuard.PointerWindow(),meter.ElapsedMilliseconds);
+                        pages.RemoveAll(p=>!Win.CanRead(p));
+                        flow.T.Guarded=true;flow.T.Protected=guard.ProtectedCount;flow.T.Deferred=guard.Deferred;
+                        flow.T.Separate=pages.Count(p=>p.Permit.Detached);flow.T.TrayReady=pages.Count(p=>p.Tray);
+                    }else if(qqActive)pages.Clear();
+                    else if(opt.Quiet)pages.RemoveAll(p=>!Win.CanRead(p));
+                    flow.T.Build=scan.Build;flow.T.ScanMs=scan.LastMs;
+                    flow.Frame(pages,meter.ElapsedMilliseconds);
+                    if(!opt.Stopped()&&opt.Priority&&guard!=null&&!guard.Interrupted)
+                        sweep.Scan(pages,flow,meter.ElapsedMilliseconds);
+                    if(guard!=null&&guard.Interrupted){
+                        flow.T.Status="检测到焦点转移，已停止";Log("焦点转到后台目标窗口，已停止所有操作。请确认窗口状态后再启动。");
+                        break;
+                    }
+                    if(flow.T.Windows==0)flow.T.Status=scan.DiscoveryIssue.Length>0?scan.DiscoveryIssue:
+                        scan.Pids.Count==0?"未找到运行中的原生电脑版 QQ":
+                        opt.Priority&&scan.ListReloading?"QQ 正在刷新会话列表，保留巡检进度":
+                        opt.Priority?"抢包优先 · 等待可用的 QQ 消息列表或独立聊天窗口":
+                        guard!=null?(guard.Deferred>0?"已保护主窗口 · 此处的红包预览需等 QQ 收进托盘":"聊天保护中 · 等待空闲的独立聊天窗口或托盘主窗口"):
+                        opt.Quiet?(qqActive?"静默暂停 · QQ 正在前台使用":scan.Hidden>0?"静默暂停 · 请把 QQ 收进系统托盘，任务栏最小化不适用":"静默暂停 · 等待 QQ 的托盘消息列表"):
+                        scan.Hidden>0?"QQ 已最小化或隐藏，请展开聊天窗口":"等待 QQ 聊天窗口";
+                    if(scan.Faults>0&&start-problem>18000){Log("有窗口暂时不可读取，已跳过并继续。");problem=start;}
+                    if(scan.LastMs>800&&start-slow>30000){Log("当前 QQ 界面响应较慢，可能漏掉快速刷过的预览。");slow=start;}
+                    if(start-last>(flow.Occupied?120:420)){OnFrame(flow.T.Copy());last=start;}
+                }catch(Exception){
+                    if(opt.Quiet)flow.Pause(meter.ElapsedMilliseconds);
+                    if(start-problem>12000){Log("界面正在变化，本次不操作。");problem=start;}
+                    if(stop.WaitOne(350))break;
+                }
+                int polling=opt.Priority&&scan.ListReloading?Math.Max(1,flow.T.Windows):flow.T.Windows;
+                if(stop.WaitOne(Delay(opt.Priority,guard!=null,opt.Quiet,polling,flow.Occupied,
+                    scan.LastMs,meter.ElapsedMilliseconds-start)))break;
+            }
+        }finally{OnFrame(flow.T.Copy());flow.End();Stopped();}
+    }
+}
+}

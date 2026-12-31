@@ -1,0 +1,150 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Windows.Automation;
+
+namespace QQNative {
+internal enum Operation { None, Session, Card, Open, Close, Word, Chain, Drawing, DismissCredit }
+internal interface IActions {
+    bool Run(Operation act,Surface page,Node target,Card card,Popup popup, string answer);
+}
+internal interface IDispatchState {bool Dispatched {get;}}
+internal class DesktopActions : IActions,IDispatchState {
+    public bool Dispatched {get;private set;}
+    readonly Func<bool> cancelled;
+    internal DesktopActions(Func<bool> stop) { cancelled=stop; }
+    internal static bool Same(Node n,Node x){
+        return n!=null && x!=null && (n==x||(!String.IsNullOrEmpty(n.Runtime)&&n.Runtime==x.Runtime && n.Css==x.Css && n.Text==x.Text));
+    }
+    internal static bool Valid(Operation act,Surface current,Node n,Card card,Popup d,string answer) {
+        if(!current.Available(n) || n.Role=="Hyperlink"||n.Role=="ToolBar")return false;
+        if(current.Permit!=null&&!current.Permit.CanRoute(act))return false;
+        if(current.Silent&&(act==Operation.Chain||act==Operation.Drawing||act==Operation.Word&&d!=null&&d.TextBox!=null))return false;
+        if(act==Operation.Session)
+            return n.Has("recent-contact-item")&&Rules.Previews(current).Any(x=>Same(x.Row,n))&&!n.Has("recent-contact-item--selected")&&!current.Elements.Any(Rules.IsClose);
+        if(act==Operation.Card)
+            return card!=null && !current.Elements.Any(Rules.IsClose)&&Rules.Cards(current).Any(x=>Same(x.Box,n)&&x.Token==card.Token&&!x.Done&&!x.Mobile&&!x.Blocked&&x.Type!=Kind.Voice);
+        if(act==Operation.DismissCredit)
+            return card==null&&answer!=null&&answer==Rules.ReceiptKey(current,d)&&Same(n,d.Close)&&Rules.IsClose(n);
+        if(d==null||card==null||d.Page.H!=current.H || card.Page.H!=current.H || d.Page.Pid!=current.Pid)return false;
+        if(act==Operation.Close)return Same(n,d.Close)&&Rules.IsClose(n)&&!d.Blocked&&(d.Claimed||d.Done||d.Mobile);
+        if(d.Done||d.Mobile||d.Blocked||d.Claimed||d.Type==Kind.Voice)return false;
+        if(act==Operation.Open)return Same(n,d.Open)&&d.Type!=Kind.Secret&&d.Type!=Kind.Chain&&d.Type!=Kind.Draw;
+        if(act==Operation.Word)return !(current.Permit!=null&&current.Permit.MainPriority&&ChatGuard.HasContent(current))&&
+            d.Type==Kind.Secret&&Same(n,d.Secret)&&Rules.SafePhrase(answer)&&answer==(d.Prompt.Length>0?d.Prompt:card.Hint);
+        string topic=d.Prompt.Length>0?d.Prompt:card.Hint;
+        if(act==Operation.Chain)return d.Type==Kind.Chain&&Same(n,d.Submit)&&d.TextBox!=null&&Rules.SafePhrase(answer)&&answer==Idioms.Next(topic);
+        if(act==Operation.Drawing)return d.Type==Kind.Draw&&Same(n,d.Canvas)&&d.Submit!=null&&Sketch.Known(answer)&&answer==topic;
+        return false;
+    }
+    static bool StillHere(Surface p,Node n){
+        if(n==null||n.El==null||n.R.IsEmpty||!Win.CanUse(p))return false;
+        var c=n.El.Current;
+        if(c.IsOffscreen!=p.BufferedRow(n)||!c.IsEnabled||c.IsPassword||c.ClassName!=n.Css||c.ControlType.ProgrammaticName!="ControlType."+n.Role)return false;
+        if(n.Role!="Edit"&&(c.Name??"").Trim()!=n.Text)return false;
+        if(n.Runtime.Length>0&&String.Join(".",n.El.GetRuntimeId())!=n.Runtime)return false;
+        return true;
+    }
+    bool Invoke(Surface p,Node n) {
+        if(cancelled()||!StillHere(p,n))return false;
+        if(p.Silent)return TrayAction.Execute(p,n,cancelled,delegate{Dispatched=true;});
+        object obj;
+        if(n.El.TryGetCurrentPattern(InvokePattern.Pattern,out obj) && !cancelled()) {
+            Dispatched=true;((InvokePattern)obj).Invoke();return true;
+        }
+        return false;
+    }
+    bool Fill(Surface p,Node n,string phrase){
+        if(p.Silent||!Rules.SafePhrase(phrase)||cancelled()||!StillHere(p,n)||n.Role!="Edit"||!n.CanSet)return false;
+        object obj;
+        if(!n.El.TryGetCurrentPattern(ValuePattern.Pattern,out obj))return false;
+        var f=(ValuePattern)obj;
+        if(f.Current.IsReadOnly||f.Current.Value.Length>0||cancelled())return false;
+        f.SetValue(phrase);
+        return !cancelled()&&f.Current.Value==phrase;
+    }
+    static Surface Refresh(Surface page) {
+        var fresh=Scanner.ReadOne(page.H);
+        if(fresh==null||fresh.Pid!=page.Pid||fresh.Tray!=page.Tray)return null;
+        fresh.Permit=page.Permit;fresh.Markers=page.Markers;
+        if(page.Snapshot&&page.Permit!=null&&!page.Permit.MainPriority&&page.Permit.InQQ){
+            fresh.Permit=page.Permit.RebindFront();
+            if(fresh.Permit==null)return null;
+        }
+        if(!Win.CanUse(fresh))return null;
+        return fresh;
+    }
+    public bool Run(Operation act, Surface page,Node n,Card card,Popup dialog,string answer){
+        Dispatched=false;
+        try{
+            if(cancelled()||!Win.CanRead(page)||!Valid(act,page,n,card,dialog,answer))return false;
+            if(page.Silent&&(act==Operation.Chain||act==Operation.Drawing||dialog!=null&&dialog.TextBox!=null&&act==Operation.Word))return false;
+            if(act==Operation.Session){
+                if((!page.Silent||Win.Active(page.H))&&Win.MouseBusy)return false;
+                // Revalidate the preview row because list virtualization may reuse the row.
+                var first=Rules.Previews(page).FirstOrDefault(x=>Same(x.Row,n));
+                if(first==null)return false;
+                var now=Refresh(page);if(now==null||now.Elements.Any(Rules.IsClose))return false;
+                var entry=Rules.Previews(now).FirstOrDefault(x=>x.Key==first.Key && x.Stamp==first.Stamp && !x.Row.Has("recent-contact-item--selected"));
+                return entry!=null && (page.Silent&&!Win.Active(now.H)||!Win.MouseBusy) && Invoke(now,entry.Row);
+            }
+            if(act==Operation.Card) {
+                if(!Rules.IsPacketNode(n)||!page.Snapshot&&!StillHere(page,n))return false;
+                if(page.Permit!=null||page.Snapshot){
+                    var fresh=Refresh(page);
+                    if(fresh==null||fresh.Selected!=page.Selected||!Valid(act,fresh,n,card,null,""))return false;
+                    var copy=Rules.Cards(fresh).FirstOrDefault(c=>c.Token==card.Token&&Same(c.Box,n));
+                    return copy!=null&&Invoke(fresh,copy.Box);
+                }
+                return Invoke(page,n);
+            }
+            var live=Refresh(page);
+            if(live==null||live.Pid!=page.Pid||live.Selected!=page.Selected||live.Tray!=page.Tray)return false;
+            var modal=Rules.Dialog(live,act==Operation.DismissCredit?Kind.Common:card.Type);
+            if(modal==null || !Same(dialog.Close,modal.Close) || dialog.Signature!=modal.Signature || !Valid(act,live,n,card,modal,answer))return false;
+            if(act==Operation.Close||act==Operation.DismissCredit)return Invoke(live,modal.Close);
+            if(act==Operation.Open)return Invoke(live,modal.Open);
+            if(act==Operation.Word||act==Operation.Chain) {
+                if(modal.TextBox!=null && !Fill(live,modal.TextBox,answer))return false;
+                return Invoke(live,act==Operation.Word?modal.Secret:modal.Submit);
+            }
+            if(act==Operation.Drawing) {
+                if(!Draw(live,modal,answer)||cancelled())return false;
+                var after=Scanner.ReadOne(live.H);
+                var check=after==null?null:Rules.Dialog(after,card.Type);
+                if(check==null || !Same(check.Close,modal.Close)||check.Blocked||check.Mobile||check.Done||check.Claimed||check.Type!=Kind.Draw||!Same(check.Submit,modal.Submit))return false;
+                return Invoke(after,check.Submit);
+            }
+        }catch(Exception){}
+        return false;
+    }
+    // Draw only on a recognized, foreground, unobstructed QQ drawing canvas.
+    bool Draw(Surface page,Popup dlg,string subject) {
+        if(page.Silent)return false;
+        var n=dlg.Canvas;var r=n.R;
+        var lines=Sketch.Lines(subject);
+        if(lines==null||r.Width<70||r.Height<70||r.Width>850||r.Height>850||!StillHere(page,n)||!Win.Active(page.H)||Win.MouseBusy)return false;
+        var handle=Win.WindowFromPoint(Win.Center(r));
+        if(handle==IntPtr.Zero||Win.GetAncestor(handle,2)!=page.H||Win.Owner(handle)!=page.Pid)return false;
+        foreach(var line in lines) {
+            if(!StillHere(page,n)||!StillHere(page,dlg.Close)||Win.Bounds(n.El.Current.BoundingRectangle)!=r)return false;
+            bool held=false;IntPtr pos=IntPtr.Zero;
+            try{
+                foreach(var q in line){
+                    var pt=new Point(r.Left+r.Width*q.X/100,r.Top+r.Height*q.Y/100);
+                    if(cancelled()||!Win.Active(page.H)||Win.MouseBusy||Win.WindowFromPoint(pt)!=handle||!r.Contains(pt))return false;
+                    pos=Win.LParam(handle,pt);
+                    if(!Win.PostMessage(handle,held?0x0200U:0x0201U,(IntPtr)1,pos))return false;
+                    held=true;Thread.Sleep(9);
+                }
+            }finally{if(held&&Win.IsWindow(handle)&&Win.Owner(handle)==page.Pid)Win.PostMessage(handle,0x0202,IntPtr.Zero,pos);}
+        }
+        return !cancelled();
+    }
+}
+}

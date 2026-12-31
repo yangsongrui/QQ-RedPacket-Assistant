@@ -1,0 +1,563 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Threading;
+using System.Windows.Automation;
+using UI=System.Windows.Automation.AutomationElement;
+
+namespace QQNative {
+// UIA's vertical position is a percentage of the scrollable distance, not of
+// the full document. Overlap adjacent pages and revisit the head between them.
+internal sealed class PagePlan {
+    internal double Goal,Resume,View,Last;
+    internal long Sent,Started,Hold;
+    internal int Hops,Pages,Turns,Tries;
+    internal bool Begun,Pending,AtHead,Done;
+    string before="";
+    double rebind=-1,from;
+    int rebinds;
+    internal const double Wait=-1;
+    internal static bool Valid(double p,double v){
+        return p>=0&&p<=100&&v>0&&v<=100&&!double.IsNaN(p)&&!double.IsNaN(v);
+    }
+    internal static double Step(double view){
+        return Math.Min(100,Math.Max(0.02,100*view/Math.Max(0.001,100-view)*0.92));
+    }
+    internal void Reset(){
+        Goal=Resume=View=Last=0;Sent=Started=Hold=0;Hops=Pages=Tries=0;
+        Pending=Begun=Done=AtHead=false;before="";rebind=-1;rebinds=0;
+    }
+    internal void Asked(double p,string signature,long now){
+        Goal=p;Sent=now;Pending=true;before=signature;rebind=-1;rebinds=0;
+    }
+    // A renderer can recycle a row between the snapshot and its MSAA lookup.
+    // Retry only the requested scroll, always with a fresh row. Never re-dispatch
+    // a packet action or reset the whole list on the first missed binding.
+    internal void Missed(double p,double target,long now){
+        if(++rebinds>6){Reset();Hold=now+500;return;}
+        Pending=false;from=p;rebind=target;Hold=now+Math.Min(270,65*rebinds);
+    }
+    // Preserve the outer cursor when QQ destroys and recreates the message
+    // list during a visit to the folded group list. Never reuse a control.
+    internal bool AfterFolder(double p,double v,long now){
+        if(!Begun||!Valid(p,v)||Math.Abs(View-v)>Math.Max(.2,View*.12)){
+            Reset();return false;
+        }
+        double target=Pending?Goal:rebind>=0?rebind:Last;
+        Pending=false;from=p;rebind=target;rebinds=Tries=0;Hold=now;before="";
+        return true;
+    }
+    internal double Next(double p,double v,long now,string signature,bool interleave){
+        Done=false;
+        if(!Valid(p,v)||now<Hold||signature.Length==0)return Wait;
+        double step=Step(v),eps=Math.Max(0.04,Math.Min(0.55,step*.12));
+        if(rebind>=0){
+            if(Math.Abs(p-rebind)>eps){
+                if(Math.Abs(p-from)<=eps)return rebind;
+                Reset();Hold=now+200;return Wait;
+            }
+            rebind=-1;rebinds=0;Last=p;Tries=0;
+        }
+        if(Pending){
+            if(now-Sent<48)return Wait;
+            bool moved=Math.Abs(p-Goal)<=eps;
+            if(!moved||before==signature&&Math.Abs(p-Last)>eps&&now-Sent<205){
+                if(now-Sent<390)return Wait;
+                if(!moved){
+                    if(++Tries<2)return Goal;
+                    Reset();Hold=now+1200;return Wait;
+                }
+            }
+            Pending=false;Tries=0;
+        }else if(Begun&&(Math.Abs(p-Last)>eps||Math.Abs(View-v)>Math.Max(0.2,View*.12))){
+            Reset();Hold=now+320;return Wait;
+        }
+        Last=p;View=v;
+        if(!Begun){
+            if(p>eps)return 0;
+            Begun=true;Started=now;Hops=0;Pages=0;Resume=0;AtHead=false;
+        }
+        if(AtHead){
+            AtHead=false;
+            if(Resume>eps){double q=Resume;Resume=0;return q;}
+        }
+        Pages++;
+        if(p>=100-eps||v>=99.95){
+            Done=true;Turns++;Begun=false;Hops=0;Hold=now+(v>=99.95?1300:0);
+            return p>eps?0:Wait;
+        }
+        var next=Math.Min(100,p+step);
+        if(interleave&&p>eps&&++Hops>=3){
+            Hops=0;Resume=next;AtHead=true;return 0;
+        }
+        return next;
+    }
+}
+
+// Only the renderer containing the verified QQ list can receive a local scroll.
+// Do not focus it, move the system cursor or generate system input.
+internal sealed class ListScroll {
+    UI live;
+    ScrollPattern scroll;
+    string runtime="";
+    int pid;
+    IntPtr hwnd;
+    [DllImport("user32.dll")]static extern bool IsWindowEnabled(IntPtr h);
+    [DllImport("user32.dll")]static extern bool GetCursorPos(out System.Drawing.Point pt);
+    internal static Node Pane(Surface p){
+        var candidates=p.Elements.Where(n=>n.Has("recent-contact-list")&&n.Role=="Pane"&&n.Live&&!n.R.IsEmpty).Take(2).ToList();
+        if(candidates.Count!=1||String.IsNullOrEmpty(candidates[0].Runtime))return null;
+        Node list=candidates[0];
+        if(list.Parents().Skip(1).Any(x=>x.Has("message")||x.Has("chat-msg-area")||x.Has("chat-input-area")||x.Has("lucky-money")))return null;
+        return p.Rows.Any(r=>r.Parents().Contains(list))?list:null;
+    }
+    internal static bool Switching(Surface p){
+        return p.Elements.Where(n=>n.Has("recent-contact-list")&&n.Role=="Pane").Take(2).Count()>1;
+    }
+    internal static bool Filled(Surface p,Node list){
+        if(list==null||list.R.Height<1)return false;
+        int filled=0,bottom=list.R.Top;
+        foreach(var n in p.Rows.Where(r=>r.Parents().Contains(list)&&r.R.IntersectsWith(list.R)).OrderBy(r=>r.R.Top)){
+            int end=Math.Min(list.R.Bottom,n.R.Bottom);
+            filled+=Math.Max(0,end-Math.Max(bottom,n.R.Top));
+            bottom=Math.Max(bottom,end);
+        }
+        return filled>=list.R.Height*.84;
+    }
+    internal static bool ActiveList(Surface p,Node list){
+        if(list==null||p.Permit==null||!p.Permit.MainPriority||p.Permit.Detached||!Win.CanRead(p)||!IsWindowEnabled(p.H))return false;
+        if(p.Elements.Any(n=>Rules.IsClose(n)||n.Has("context-menu")||n.Has("multi-select")||
+            n.Has("search-header")||n.Has("record-panel")||n.Has("search-result-item")||
+            n.Role=="Edit"&&n.Focus&&n.Parents().Any(t=>t.Has("q-search")||t.Has("search-bar-input")||t.Has("search-input"))))return false;
+#if CHAT_MOCK
+        if(p.Permit.Guard.MockFront!=null)return true;
+#endif
+        return Win.Class(p.H)=="Chrome_WidgetWin_1"&&list.Has("q-scroll-view");
+    }
+    internal static bool PointerBusy(Surface p,Node list){
+        if(p.Tray)return false;
+#if CHAT_MOCK
+        if(p.Permit!=null&&p.Permit.Guard.MockFront!=null)return false;
+#endif
+        System.Drawing.Point pt;
+        if(!GetCursorPos(out pt))return true;
+        return Win.InWindow(p.H,pt)&&list.R.Contains(pt);
+    }
+    internal void Clear(){live=null;scroll=null;runtime="";pid=0;hwnd=IntPtr.Zero;}
+    bool Bind(Surface p,Node list) {
+        if(!ActiveList(p,list))return false;
+        if(live==null||p.H!=hwnd||p.Pid!=pid||runtime!=list.Runtime){
+            Clear();
+            var root=UI.FromHandle(p.H);
+            if(root==null)return false;
+            var element=root.FindFirst(TreeScope.Descendants,new PropertyCondition(UI.ClassNameProperty,list.Css));
+            if(element==null||String.Join(".",element.GetRuntimeId())!=list.Runtime)return false;
+            live=element;runtime=list.Runtime;pid=p.Pid;hwnd=p.H;
+        }
+        var c=live.Current;
+        if(!c.IsEnabled||c.IsOffscreen||c.IsPassword||c.ControlType!=ControlType.Pane||
+           !c.ClassName.Split(' ').Contains("recent-contact-list")||Win.Bounds(c.BoundingRectangle)!=list.R||
+           String.Join(".",live.GetRuntimeId())!=runtime){Clear();return false;}
+        return true;
+    }
+    internal bool Read(Surface p,Node list,out double pos,out double view){
+        pos=view=0;
+        try{
+            if(!Bind(p,list))return false;
+            if(scroll==null){
+                object value;
+                if(!live.TryGetCurrentPattern(ScrollPattern.Pattern,out value)){
+                    if(p.Rows.Any(n=>n.Offscreen||n.R.Top<list.R.Top-3||n.R.Bottom>list.R.Bottom+3))return false;
+                    view=100;return true;
+                }
+                scroll=(ScrollPattern)value;
+            }
+            if(!scroll.Current.VerticallyScrollable){view=100;return true;}
+            pos=scroll.Current.VerticalScrollPercent;view=scroll.Current.VerticalViewSize;
+            return PagePlan.Valid(pos,view);
+        }catch{Clear();return false;}
+    }
+    internal bool Move(Surface p,Node list,double target,Func<bool> stop){
+        if(target<0||target>100||double.IsNaN(target)||stop()||scroll==null)return false;
+        try{
+            if(!Bind(p,list)||scroll==null||!scroll.Current.VerticallyScrollable||stop())return false;
+            if(PointerBusy(p,list)||!ActiveList(p,list)||stop())return false;
+            var anchor=p.Rows.Where(n=>n.Live&&list.R.Contains(n.R)&&n.Parents().Contains(list))
+                .OrderBy(n=>Math.Abs(Win.Center(n.R).Y-Win.Center(list.R).Y)).FirstOrDefault();
+            if(anchor==null)return false;
+
+            var service=AccessibleList.Service(TrayAction.ScrollAnchor(p,anchor));
+            if(service==null||stop()||!ActiveList(p,list)||!Bind(p,list)||PointerBusy(p,list))return false;
+            double view=scroll.Current.VerticalViewSize,pos=scroll.Current.VerticalScrollPercent;
+            if(!PagePlan.Valid(pos,view))return false;
+            int offset=(int)Math.Round((target-pos)*list.R.Height*(100.0-view)/(100.0*view));
+            if(stop()||!Win.CanRead(p))return false;
+            int hr=service.ScrollToPoint(0,anchor.R.Left-(list.R.Left-p.Root.R.Left),anchor.R.Top-offset-(list.R.Top-p.Root.R.Top));
+            if(p.Permit.Front!=p.H&&Win.GetForegroundWindow()==p.H)p.Permit.Guard.AfterAction(p.Permit);
+#if CHAT_MOCK
+            if(Environment.GetCommandLineArgs().Contains("-v"))Console.WriteLine("scroll hr="+hr+" pos="+pos+" target="+target+" dy="+offset+" top="+list.R.Top+" root="+p.Root.R.Top+" row="+anchor.R.Top);
+#endif
+            return hr>=0;
+        }catch{Clear();return false;}
+    }
+}
+
+internal sealed class VisitCounts {
+    readonly HashSet<string> seen=new HashSet<string>(),quiet=new HashSet<string>(),nested=new HashSet<string>();
+    readonly HashSet<string> round=new HashSet<string>(),roundMuted=new HashSet<string>();
+    internal void Observe(Surface p,bool folder,Totals t,bool includeMain=true){
+        foreach(var row in p.Rows){
+            string name=Folders.Title(row);
+            if(name.Length==0||Folders.Label(name))continue;
+            string key=Rules.ShortKey(name);
+            if(seen.Count<20000)seen.Add(key);
+            if(!folder&&includeMain&&round.Count<20000)round.Add(key);
+            if(row.All().Any(x=>x.Has("no-disturb-icon"))){
+                if(quiet.Count<20000)quiet.Add(key);
+                if(!folder&&includeMain&&roundMuted.Count<20000)roundMuted.Add(key);
+            }
+            if(folder&&nested.Count<20000)nested.Add(key);
+        }
+        t.Seen=seen.Count;t.SeenMuted=quiet.Count;t.SeenFolders=nested.Count;
+    }
+    internal void Complete(Totals t,long ms){
+        t.Rounds++;t.LastSize=round.Count;t.LastMuted=roundMuted.Count;
+        t.LastSpan=(int)Math.Min(999999,Math.Max(0,ms));
+        Restart();
+    }
+    internal void Restart(){round.Clear();roundMuted.Clear();}
+    internal static string Signature(Surface p){
+        var m=p.Rows.Select(x=>Rules.RowKey(p,x)).Where(x=>x.Length>0).ToArray();
+        return m.Length==0?"":Rules.ShortKey(String.Join(":",m));
+    }
+}
+}
+
+namespace QQNative {
+internal enum FolderAction { Enter, Back, Restore }
+internal static class Folders {
+    internal static string Title(Node row){
+        var t=row.All().FirstOrDefault(x=>x.Role=="Text"&&x.Text.Length>0);
+        return t==null?"":t.Text;
+    }
+    internal static bool Label(string name){return name=="群助手"||name=="群聊助手"||name=="折叠的群聊";}
+    internal static bool Inside(Surface page){
+        return page.Elements.Any(n=>n.Live&&n.Role=="Text"&&Label(n.Text)&&
+           !n.Parents().Any(t=>t.Has("recent-contact-item")||t.Has("chat-msg-area")||t.Has("message")||t.Has("chat-header__contact-name")))&&
+           page.Elements.Any(n=>n.Live&&n.Has("list-back")&&Title(n)=="返回");
+    }
+    internal static bool CleanSublist(Surface p){
+        if(!Inside(p)||ListScroll.Switching(p)||p.Rows.Any(n=>Label(Title(n))))return false;
+        var pane=ListScroll.Pane(p);
+        return pane!=null&&p.Rows.All(n=>n.Parents().Contains(pane));
+    }
+    internal static Node Header(Surface page){
+        if(Inside(page))return null;
+        var matches=page.Rows.Where(n=>{
+            if(!n.Clickable||n.Has("recent-contact-item--selected")||!n.Parents().Any(t=>t.Has("recent-contact-list")))return false;
+            var labels=n.All().Where(x=>x.Role=="Text"&&x.Text.Length>0).Select(x=>x.Text).ToList();
+            return labels.Count==3&&Label(labels[0])&&n.All().Any(a=>a.Has("item__content")&&a.Kids.Any(k=>k.Role=="Image"))&&
+                System.Text.RegularExpressions.Regex.IsMatch(labels[2],@"^\d{1,4}\+?个群聊有新消息$")&&
+                !n.All().Any(x=>x.Role=="Hyperlink"||x.Role=="Edit");
+        }).Take(2).ToList();
+        return matches.Count==1?matches[0]:null;
+    }
+    internal static string Stamp(Node n){return Rules.ShortKey(String.Join("|",n.All().Where(x=>x.Role=="Text").Select(x=>x.Text)));}
+    internal static Node Pick(Surface p,FolderAction kind,string name){
+        if(p.Permit==null||!p.Permit.MainPriority||p.Permit.InQQ||!p.Silent||
+            p.Elements.Any(Rules.IsClose)||p.Chat&&ChatGuard.HasContent(p))return null;
+        if(kind==FolderAction.Enter){
+            var header=Header(p);
+            return header!=null&&Stamp(header)==name?header:null;
+        }
+        if(kind==FolderAction.Back){
+            if(!Inside(p))return null;
+            var back=p.Elements.Where(n=>n.Live&&n.Clickable&&n.Has("list-back")&&n.Role=="Group"&&
+                Title(n)=="返回"&&!n.Parents().Any(x=>x.Has("message")||x.Has("recent-contact-item")||x.Has("chat-msg-area"))).Take(2).ToList();
+            return back.Count==1?back[0]:null;
+        }
+        if(Inside(p)||p.Chat||ChatGuard.Topic(p)!=""||p.Selected!=""||name.Length==0||Label(name))return null;
+        var exact=p.Rows.Where(n=>Title(n)==name&&n.Clickable&&n.Parents().Any(t=>t.Has("recent-contact-list"))).Take(2).ToList();
+        return exact.Count==1?exact[0]:null;
+    }
+    internal static bool Invoke(Surface p,FolderAction action,string key,Func<bool> abort){
+        var target=Pick(p,action,key);
+        if(target==null||abort()||!Win.CanRead(p))return false;
+        try{
+            var q=Scanner.ReadOne(p.H);
+            if(q==null||q.Pid!=p.Pid||q.Tray!=p.Tray||abort())return false;
+            q.Permit=p.Permit;
+            if(!Win.CanUse(q)||p.Selected!=q.Selected||ChatGuard.Topic(p)!=ChatGuard.Topic(q))return false;
+            var pane=ListScroll.Pane(q);
+            if(!ListScroll.ActiveList(q,pane)||ListScroll.PointerBusy(q,pane))return false;
+            var item=Pick(q,action,key);
+            if(item==null||item.Runtime.Length==0||!DesktopActions.Same(item,target)||abort())return false;
+            if(action==FolderAction.Enter&&Rules.Previews(q).Any(r=>!r.Row.Has("recent-contact-item--selected")&&r.Type!=Kind.Voice))return false;
+            return TrayAction.Execute(q,item,abort,delegate{});
+        }catch{return false;}
+    }
+}
+
+internal sealed class FolderVisit {
+    enum Mode { Idle,Opening,Checking,Leaving,Finding,Confirm }
+    Mode state;
+    long until,lastEntry=-60000,lastCheck=-60000;
+    string anchor="",topic="",lastStamp="";
+    bool visitReported,returnReported,nearHead;
+    int lastRound=-1;
+    double at;
+    internal readonly PagePlan Inner=new PagePlan();
+    internal bool Active{get{return state!=Mode.Idle;}}
+    internal bool Nesting{get{return state==Mode.Opening||state==Mode.Checking||state==Mode.Leaving;}}
+    internal void Cancel(){
+        state=Mode.Idle;Inner.Reset();anchor=topic="";until=0;
+    }
+    internal void Remember(Surface p,double pos){
+        if(Active||Folders.Inside(p))return;
+        string current=ChatGuard.Topic(p);
+        if(topic!=current){anchor="";topic=current;}
+        if(!p.Chat){anchor="";return;}
+        if(current=="")return;
+        var row=p.Rows.FirstOrDefault(n=>n.Has("recent-contact-item--selected"));
+        if(row==null)return;
+        string key=Folders.Title(row);
+        if(key.Length>0&&!Folders.Label(key)&&p.Rows.Count(n=>Folders.Title(n)==key)==1&&ChatGuard.Key(key)==current){
+            anchor=key;at=pos;
+        }
+    }
+    internal bool TryEnter(Surface p,long now,int round,bool beginning,double pos,Func<bool> abort){
+        if(Active||now-lastEntry<2400||p.Permit.InQQ||p.Chat&&(anchor==""||ChatGuard.Key(anchor)!=ChatGuard.Topic(p))||
+           p.Chat&&ChatGuard.HasContent(p)||Folders.Inside(p))return false;
+        var item=Folders.Header(p);if(item==null)return false;
+        var stamp=Folders.Stamp(item);
+        if(pos<.4)nearHead=true;
+        if(lastStamp==stamp){
+            if(now-lastCheck<12000)return false;
+            if(now-lastCheck<30000&&(round==lastRound||nearHead&&!beginning))return false;
+        }
+        lastEntry=now;
+        if(!Folders.Invoke(p,FolderAction.Enter,stamp,abort))return false;
+        lastStamp=stamp;lastCheck=now;lastRound=round;
+        state=Mode.Opening;until=now+2000;return true;
+    }
+    // A user-opened sublist is never auto-closed. Only an assistant-owned
+    // folder can be left, and only a uniquely verified previous row restored.
+    internal bool Continue(Surface p,Node pane,double pos,double view,long now,Totals t,ListScroll bar,
+       Func<bool> abort,Action<string> log){
+        bool inside=Folders.Inside(p);
+        if(state==Mode.Idle)return false;
+        if(state==Mode.Opening){
+            t.RangeState="等待群助手列表";
+            if(!inside||!Folders.CleanSublist(p)){if(now>=until)Cancel();return true;}
+            if(!visitReported){log("已进入群助手，正在检查折叠会话。");visitReported=true;}
+            state=Mode.Checking;Inner.Reset();until=now+7000;
+        }
+        if(state==Mode.Checking){
+            if(!inside){Cancel();return true;}
+            t.RangeState="检查群助手";
+            var next=Inner.Next(pos,view,now,VisitCounts.Signature(p),false);
+            if(Inner.Done||now>=until){
+                if(Folders.Invoke(p,FolderAction.Back,"",abort)){
+                    state=Mode.Leaving;until=now+1800;
+                }else if(now>=until){Cancel();log("群助手返回控件已变化，已停止自动返回。");}
+                return true;
+            }
+            if(next>=0){
+                if(bar.Move(p,pane,next,abort))Inner.Asked(next,VisitCounts.Signature(p),now);
+                else Inner.Missed(pos,next,now);
+            }
+            return true;
+        }
+        if(state==Mode.Leaving){
+            t.RangeState="返回主会话列表";
+            if(inside){if(now>=until){Cancel();log("QQ 尚未退出群助手，已停止重复操作。");}return true;}
+            if(p.Chat||p.Selected!=""||anchor==""){
+                if(!returnReported&&anchor!=""&&ChatGuard.Topic(p)==ChatGuard.Key(anchor)){
+                    log("群助手巡检结束，已核对原对话。");returnReported=true;
+                }
+                Cancel();return true;
+            }
+            state=Mode.Finding;until=now+1400;
+        }
+        if(state==Mode.Finding){
+            t.RangeState="核对原对话";
+            if(inside||p.Chat||p.Selected!=""||now>=until){
+                if(now>=until&&!p.Chat)log("未能唯一定位原对话，已返回消息列表。");
+                Cancel();return true;
+            }
+            if(Folders.Pick(p,FolderAction.Restore,anchor)!=null){
+                if(Folders.Invoke(p,FolderAction.Restore,anchor,abort)){state=Mode.Confirm;until=now+1600;}
+            }else if(Math.Abs(pos-at)>.2&&now<until-1000)bar.Move(p,pane,at,abort);
+            return true;
+        }
+        if(state==Mode.Confirm){
+            t.RangeState="恢复原对话";
+            var title=ChatGuard.Topic(p);
+            if(p.Chat&&title!=""||now>=until){
+                if(p.Chat&&title!=""&&title==ChatGuard.Key(anchor)){
+                    if(!returnReported){log("群助手巡检结束，已核对原对话。");returnReported=true;}
+                }else log("QQ 未确认恢复原对话，未重复点击。");
+                Cancel();
+            }
+            return true;
+        }
+        return false;
+    }
+}
+}
+
+namespace QQNative {
+internal sealed class RangeScan {
+    readonly Options cfg;
+    readonly Action<string> log;
+    readonly ListScroll bar=new ListScroll();
+    readonly VisitCounts counts=new VisitCounts();
+    readonly PagePlan outer=new PagePlan();
+    readonly FolderVisit folder=new FolderVisit();
+    long pause,warning=-20000;
+    bool lastAuto,ourScroll;
+    string completedMode="";
+    long reportAt;
+    int pid;
+    IntPtr handle;
+    internal RangeScan(Options options,Action<string> notify){cfg=options;log=notify;}
+    internal static bool Allowed(Options options,Surface p){
+        return options.Sweep&&options.Quiet&&options.Protect&&options.Follow&&options.Priority&&
+           !options.ObserveOnly&&!options.Stopped()&&p!=null&&p.Permit!=null&&p.Permit.MainPriority&&
+           !p.Permit.Detached&&(options.SweepVisible||!p.Permit.InQQ);
+    }
+    void Clear(){
+        bar.Clear();outer.Reset();folder.Cancel();counts.Restart();ourScroll=false;
+    }
+    internal void Scan(List<Surface> pages,WindowFlows flows,long now){
+        var t=flows.T;t.Wide=cfg.Priority;
+        if(!t.Wide)return;
+        var lists=pages.Where(x=>x.Permit!=null&&x.Permit.MainPriority).ToArray();
+        if(lists.Length!=1){
+            t.RangeState=lists.Length==0?"等待消息列表":"多个主窗口，暂停翻页";
+            if(lists.Length>1)Clear();
+            return;
+        }
+        var p=lists[0];
+        if(p.Pid!=pid||p.H!=handle){
+            Clear();pid=p.Pid;handle=p.H;pause=0;
+        }
+        bool inner=Folders.Inside(p);
+        bool switching=ListScroll.Switching(p);
+        if(!switching)counts.Observe(p,inner&&Folders.CleanSublist(p),t,!inner&&!folder.Active);
+        if(cfg.ObserveOnly){t.RangeState="只观察，不翻页";return;}
+        if(!cfg.Sweep){
+            if(lastAuto)Clear();
+            lastAuto=false;t.RangeState="翻页关闭";return;
+        }
+        lastAuto=true;
+        if(flows.Busy(p)||p.Elements.Any(Rules.IsClose)){t.RangeState="红包处理中，暂停翻页";pause=now+80;return;}
+        if(now<pause)return;
+        if(switching){t.RangeState="等待会话列表切换";bar.Clear();return;}
+        var list=ListScroll.Pane(p);
+        if(list==null||!ListScroll.ActiveList(p,list)){t.RangeState="等待可用会话栏";return;}
+        if(ListScroll.PointerBusy(p,list)||(!p.Tray&&p.Permit.InQQ&&Win.MouseBusy)){
+            t.RangeState="正在使用列表，暂停翻页";pause=now+420;return;
+        }
+        bool enabled=Allowed(cfg,p);
+        if(folder.Active&&p.Permit.InQQ){
+            folder.Cancel();outer.Reset();ourScroll=false;counts.Restart();
+        }
+        if(!enabled){
+            t.RangeState="QQ 在前台，暂停翻页";
+            if(ourScroll&&!inner){
+                double cur,v;
+                if(bar.Read(p,list,out cur,out v)&&cur>.4)
+                    bar.Move(p,list,0,cfg.Stopped);
+            }
+            if(ourScroll){Clear();}
+            return;
+        }
+        if(inner&&!folder.Active){t.RangeState="检查手动打开的群助手";return;}
+        try{
+            double pos,view;
+            if(!bar.Read(p,list,out pos,out view)){
+                if(folder.Active){t.RangeState="等待群助手切页";bar.Clear();pause=now+80;return;}
+                if(now-warning>20000){log("QQ 暂未提供可用的会话栏滚动控件，继续检查当前页。");warning=now;}
+                t.RangeState="等待 QQ 滚动控件";pause=now+550;return;
+            }
+            Func<bool> stop=()=>!Allowed(cfg,p)||!Win.CanRead(p);
+            if(view<99.95&&!ListScroll.Filled(p,list)){
+                t.RangeState="等待会话行加载";return;
+            }
+            if(folder.Active){
+                if(folder.Continue(p,list,pos,view,now,t,bar,stop,log)){
+                    if(!folder.Active){
+                        if(inner||!outer.AfterFolder(pos,view,now)){outer.Reset();counts.Restart();}
+                        bar.Clear();
+                    }
+                    return;
+                }
+            }
+            if(cfg.Folders&&!p.Permit.InQQ&&!inner){
+                folder.Remember(p,pos);
+                if(folder.TryEnter(p,now,t.Rounds,!outer.Begun,pos,()=>stop()||!cfg.Folders)){
+                    bar.Clear();t.RangeState="进入群助手";return;
+                }
+            }
+            string signature=VisitCounts.Signature(p);
+            bool started=outer.Begun;
+            double goal=outer.Next(pos,view,now,signature,true);
+            if(!started&&outer.Begun){counts.Restart();counts.Observe(p,false,t);}
+            if(outer.Done){
+                counts.Complete(t,now-outer.Started);
+                var mode=p.Tray?"托盘":p.Permit.InQQ?"前台":"后台";
+                if(t.Rounds==1||completedMode!=mode||now-reportAt>=60000){
+                    log(mode+"巡检已到列表末尾，第 "+t.Rounds+" 轮检查 "+t.LastSize+" 个会话名称，用时 "+
+                        (t.LastSpan/1000.0).ToString("0.0")+" 秒。");
+                    reportAt=now;completedMode=mode;
+                }
+            }
+            t.RangeState=view>=99.95?"会话栏已全部显示":(p.Tray?"托盘":p.Permit.InQQ?"前台":"后台")+"巡检 "+(int)Math.Round(pos)+"%";
+            if(goal<0)return;
+            if(bar.Move(p,list,goal,stop)){
+                outer.Asked(goal,signature,now);ourScroll=true;t.Pages++;
+            }else{outer.Missed(pos,goal,now);t.RangeState="会话行刷新，原位重试";}
+        }catch{
+            if(now-warning>18000){log("会话栏正在刷新，暂时保留当前页检测。");warning=now;}
+            bar.Clear();t.RangeState="重新核对会话栏";pause=now+510;
+        }
+    }
+}
+}
+
+
+namespace QQNative {
+// Public Windows IAccessible2 interface, requested via COM IServiceProvider.
+// Only role and scroll methods are called. Preserve inherited IDispatch and
+// IAccessible slots so the managed declaration matches the public IDL.
+[ComImport,Guid("6D5140C1-7436-11CE-8034-00AA006009FA"),InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+internal interface IAccessService {
+    [PreserveSig]int QueryService(ref Guid service,ref Guid iid,[MarshalAs(UnmanagedType.Interface)]out IAccessibleScroll result);
+}
+[ComImport,Guid("E89F726E-C4F4-4C19-BB19-B647D7FA8478"),InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+internal interface IAccessibleScroll {
+    void TypeCount();void TypeInfo();void Names();void InvokeDispatch();
+    void Parent();void Count();void Child();void Name();void Value();void Description();
+    void Role();void State();void Help();void HelpTopic();void Shortcut();void Focus();
+    void Selection();void DefaultAction();void Select();void Location();void Navigate();
+    void HitTest();void DoAction();void SetName();void SetValue();
+    void RelationCount();void Relation();void Relations();
+    [PreserveSig]int GetExtendedRole(out int role);
+    [PreserveSig]int ScrollTo(int align);
+    [PreserveSig]int ScrollToPoint(int coordinateType,int x,int y);
+}
+internal static class AccessibleList {
+    internal static IAccessibleScroll Service(Accessibility.IAccessible item){
+        var sp=item as IAccessService;
+        if(sp==null)return null;
+        Guid iid=typeof(IAccessibleScroll).GUID,service=typeof(Accessibility.IAccessible).GUID;
+        IAccessibleScroll obj;
+        if(sp.QueryService(ref service,ref iid,out obj)>=0&&obj!=null)return obj;
+        service=iid;
+        return sp.QueryService(ref service,ref iid,out obj)>=0?obj:null;
+    }
+}
+}

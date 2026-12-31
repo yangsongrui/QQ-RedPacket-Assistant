@@ -1,0 +1,368 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Threading;
+using System.Windows.Forms;
+
+[assembly: System.Reflection.AssemblyTitle("红包助手 · 原生电脑版 QQ")]
+[assembly: System.Reflection.AssemblyProduct("QQNative · 本地窗口助手（非官方）")]
+[assembly: System.Reflection.AssemblyDescription("仅操作原生 QQ 窗口中的红包控件，默认停止。")]
+[assembly: System.Reflection.AssemblyVersion("1.4.0.0")]
+
+namespace QQNative {
+internal class Dashboard:Form {
+    static readonly Color Paper=Color.FromArgb(247,247,245), Ink=Color.FromArgb(31,39,50),
+       Gray=Color.FromArgb(82,94,109), Green=Color.FromArgb(0,108,87), Red=Color.FromArgb(190,53,40),
+       Blue=Color.FromArgb(29,72,125), Ice=Color.FromArgb(227,235,244), Clay=Color.FromArgb(253,234,226);
+    readonly Button start=new Button(),observe=new Button(),stop=new Button(),dismissReceipt=new Button();
+    string receiptKey;
+    readonly CheckBox follow=new CheckBox(),words=new CheckBox(),play=new CheckBox(),skipFirst=new CheckBox(),quiet=new CheckBox(),protect=new CheckBox(),priority=new CheckBox();
+    readonly NotifyIcon tray=new NotifyIcon();
+    readonly ContextMenuStrip trayMenu=new ContextMenuStrip();
+    readonly ToolStripMenuItem trayStop=new ToolStripMenuItem("停止本次运行");
+    readonly Label modeHint=new Label();
+    readonly CheckBox wide=new CheckBox(),always=new CheckBox(),nested=new CheckBox();
+    readonly Label rangeHint=new Label();
+    bool observeRun;
+    readonly Label lamp=new Label(), status=new Label(),hotkey=new Label(),details=new Label(),version=new Label();
+    readonly ListBox history=new ListBox();
+    readonly Panel viewport=new Panel{Dock=DockStyle.Fill,AutoScroll=true};
+    readonly Panel page=new Panel();
+    CompatibilityDialog compatibility;
+    readonly Label[] figures=new Label[5];
+    readonly Queue<string> local=new Queue<string>();
+    Observer observer;
+    bool closing,registered,startHidden;
+    internal Dashboard(bool startInTray=false){
+        SuspendLayout();
+        startHidden=startInTray;
+        Text="红包助手 1.4.0  ·  原生电脑版 QQ";
+        StartPosition=FormStartPosition.CenterScreen;BackColor=Paper;ForeColor=Ink;
+        Font=new Font("Microsoft YaHei UI",10f);
+        AutoScaleMode=AutoScaleMode.None;
+        ClientSize=new Size(760,748);MinimumSize=new Size(440,320);
+        Controls.Add(viewport);page.Size=ClientSize;viewport.Controls.Add(page);
+        Load+=delegate{
+            // Keep the designed size after DPI scaling. A small display gets a
+            // scrollable viewport instead of overlapping controls or clipped logs.
+            var design=page.Size;
+            var work=Screen.FromHandle(Handle).WorkingArea;
+            var max=new Size(Math.Max(1,work.Width-12),Math.Max(1,work.Height-12));
+            MinimumSize=new Size(Math.Min(MinimumSize.Width,max.Width),Math.Min(MinimumSize.Height,max.Height));
+            history.ItemHeight=Math.Max(history.ItemHeight,history.Font.Height+8);
+            viewport.AutoScrollMinSize=design;
+            Action fit=delegate{
+                var client=viewport.ClientSize;
+                page.Size=new Size(Math.Max(design.Width,client.Width),Math.Max(design.Height,client.Height));
+            };
+            viewport.ClientSizeChanged+=delegate{fit();};
+            if(WindowState==FormWindowState.Normal){
+                int width=Width+(Height>max.Height?SystemInformation.VerticalScrollBarWidth:0);
+                Size=new Size(Math.Min(width,max.Width),Math.Min(Height,max.Height));
+                Location=new Point(work.Left+(work.Width-Width)/2,work.Top+(work.Height-Height)/2);
+            }
+            fit();
+        };
+        try{Icon=Icon.ExtractAssociatedIcon(Application.ExecutablePath);}catch{}
+        var stripe=new Panel{BackColor=Red};stripe.SetBounds(26,24,6,31);page.Controls.Add(stripe);
+        Caption(this,"红包助手",42,12,151,52,19,Ink,true);
+        Caption(this,"电脑版 QQ  ·  非官方",192,19,181,39,10,Gray,false);
+        var check=new Button();
+        MakeButton(check,"兼容检查",382,20,104,35,Ice,Blue);check.Anchor=AnchorStyles.Right|AnchorStyles.Top;
+        check.Click+=delegate{
+            if(compatibility!=null&&!compatibility.IsDisposed){compatibility.Activate();return;}
+            compatibility=new CompatibilityDialog();
+            compatibility.Show(this);
+        };
+        var tuck=new Button();
+        MakeButton(tuck,"收起助手",496,20,104,35,Ice,Blue);tuck.Anchor=AnchorStyles.Right|AnchorStyles.Top;
+        tuck.Click+=delegate{Tuck();};
+        tray.Icon=Icon??SystemIcons.Application;
+        tray.Text="红包助手 · 已停止";
+        trayMenu.Items.Add("显示窗口",null,delegate{Reveal();});
+        trayMenu.Items.Add(trayStop);trayStop.Click+=delegate{Halt();};
+        trayMenu.Items.Add(new ToolStripSeparator());
+        trayMenu.Items.Add("退出助手",null,delegate{Close();});
+        tray.ContextMenuStrip=trayMenu;
+        tray.DoubleClick+=delegate{Reveal();};
+        Resize+=delegate{if(WindowState==FormWindowState.Minimized&&!closing)Tuck();};
+        Set(lamp,this,613,20,120,35,10,true);lamp.Anchor=AnchorStyles.Right|AnchorStyles.Top;
+        lamp.TextAlign=ContentAlignment.MiddleCenter;lamp.BackColor=Ice;lamp.ForeColor=Blue;lamp.Text="未启动";
+        var top=new Panel{BackColor=Color.White};
+        top.SetBounds(26,72,708,107);top.Anchor=AnchorStyles.Top|AnchorStyles.Left|AnchorStyles.Right;page.Controls.Add(top);
+        string[] names={"识别卡片","打开会话","尝试领取","到账提示","跳过或中止"};
+        for(int i=0;i<names.Length;i++){
+            int x=18+139*i;
+            Caption(top,names[i],x,4,124,40,10,Gray,false);
+            figures[i]=Caption(top,"0",x,37,121,60,22,i==3?Green:Ink,true);
+            if(i>0){var b=new Panel{BackColor=Color.FromArgb(232,235,238)};b.SetBounds(x-15,19,1,70);top.Controls.Add(b);}
+        }
+        Set(status,this,25,182,710,30,10,true);
+        status.Text="等待启动   ·   QQ 收进托盘后可静默检查";
+        Set(details,this,25,211,710,29,9,false);details.ForeColor=Gray;
+        details.Text="可保留免打扰。开启聊天保护和抢包优先后可设置列表巡检。";
+        status.Anchor=details.Anchor=AnchorStyles.Top|AnchorStyles.Left|AnchorStyles.Right;
+        Choice(quiet,"托盘静默模式",26,245,true);
+        Choice(protect,"聊天保护（允许后台独立窗口）",374,245,false);
+        Set(modeHint,this,374,352,360,34,9,false);modeHint.ForeColor=Gray;
+        Choice(follow,"自动打开出现红包预览的会话",26,281,true);
+        Choice(skipFirst,"忽略启动时已加载的卡片和预览",374,281,false);
+        Choice(words,"允许发送红包指定的文字口令",26,317,false);
+        Choice(play,"尝试画图和接龙（可能发消息）",374,317,false);
+        Choice(priority,"抢包优先（打字时也允许切群）",26,352,false);
+        protect.CheckedChanged+=delegate{DescribeMode();};
+        priority.CheckedChanged+=delegate{DescribeMode();};
+        follow.CheckedChanged+=delegate{DescribeMode();};
+        quiet.CheckedChanged+=delegate{
+            play.Enabled=!quiet.Checked&&observer==null;
+            protect.Enabled=quiet.Checked&&observer==null;
+            if(!quiet.Checked)protect.Checked=false;
+            if(quiet.Checked)play.Checked=false;
+            DescribeMode();
+        };
+        var sweepBox=new Panel{BackColor=Color.FromArgb(232,241,238)};
+        sweepBox.SetBounds(26,392,708,66);sweepBox.Anchor=AnchorStyles.Left|AnchorStyles.Right|AnchorStyles.Top;page.Controls.Add(sweepBox);
+        wide.Text="全列表巡检";always.Text="始终巡检（包括前台）";nested.Text="巡检群助手";
+        wide.SetBounds(14,2,184,33);always.SetBounds(214,2,259,33);nested.SetBounds(497,2,192,33);
+        wide.Checked=true;
+        foreach(var b in new[]{wide,always,nested}){
+            b.Cursor=Cursors.Hand;sweepBox.Controls.Add(b);
+            b.CheckedChanged+=delegate{DescribeSweep(true);};
+        }
+        Set(rangeHint,sweepBox,13,32,684,31,9,false);rangeHint.ForeColor=Green;
+        MakeButton(start,"开始自动抢",26,472,162,46,Red,Color.White);
+        MakeButton(observe,"只观察",200,472,121,46,Ice,Blue);
+        MakeButton(stop,"停止",333,472,111,46,Color.FromArgb(229,230,230),Ink);
+        Set(hotkey,this,451,473,279,44,9,false);hotkey.ForeColor=Gray;hotkey.TextAlign=ContentAlignment.MiddleRight;
+        hotkey.Anchor=AnchorStyles.Top|AnchorStyles.Right;
+        hotkey.Text="启动后可按 Ctrl + Alt + F8 停止";
+        MakeButton(dismissReceipt,"收起已到账弹窗并继续",456,472,278,46,Ice,Blue);
+        dismissReceipt.Anchor=AnchorStyles.Top|AnchorStyles.Right;
+        dismissReceipt.Visible=false;
+        dismissReceipt.Click+=delegate{
+            if(observer==null||observeRun||receiptKey==null)return;
+            observer.RequestReceiptDismissal(receiptKey);
+            receiptKey=null;dismissReceipt.Visible=false;hotkey.Visible=true;
+        };
+        Caption(this,"本次记录",25,526,128,37,11,Ink,true);
+        Set(version,this,167,527,567,35,9,false);
+        version.TextAlign=ContentAlignment.MiddleRight;version.ForeColor=Gray;
+        version.Anchor=AnchorStyles.Top|AnchorStyles.Right;
+        version.Text="记录仅在内存中，不保存聊天内容";
+        history.SetBounds(26,565,708,139);history.Anchor=AnchorStyles.Left|AnchorStyles.Right|AnchorStyles.Top|AnchorStyles.Bottom;
+        history.BackColor=Color.White;history.ForeColor=Ink;history.BorderStyle=BorderStyle.None;
+        history.IntegralHeight=false;history.DrawMode=DrawMode.OwnerDrawFixed;history.ItemHeight=26;
+        history.DrawItem+=PaintLog;page.Controls.Add(history);
+        var hint=Caption(this,"第三方自动化有账号受限风险。最小化可收进托盘，右键图标可停止，关闭窗口即退出。",26,706,710,37,9,Gray,false);
+        hint.Anchor=AnchorStyles.Left|AnchorStyles.Bottom|AnchorStyles.Right;
+        start.Click+=delegate {
+            string prompt=(priority.Checked?"已启用聊天保护和抢包优先。QQ 展开或收进托盘时都尝试领取。即使正在打字也会切换会话，可能造成消息发错群。发送前请核对群名。助手不改写普通输入框，不模拟回车。":
+                protect.Checked?"聊天保护会跳过前台和已展开的主窗口，只尝试操作后台独立聊天窗口及托盘主窗口。QQ 自身可能弹窗或改变焦点。":
+                quiet.Checked?"只在 QQ 收进托盘时尝试领取。展开 QQ 会暂停。":"将尝试领取已展开的 QQ 窗口中的红包，可能切换焦点。")+"\r\n第三方自动化可能导致账号功能受限。";
+            if(follow.Checked)prompt+="\r\n\r\n已启用会话切换，可能改变当前对话并标为已读。";
+            if(priority.Checked&&wide.Checked)prompt+="\r\n\r\n"+(always.Checked?"始终巡检会翻动前台、后台和托盘的 QQ 会话列表。":"全列表巡检会在 QQ 后台或收进托盘时翻动会话列表。")+
+                (nested.Checked?"巡检群助手可能清除未读角标或改变当前聊天。":"");
+            if(words.Checked||play.Checked)prompt+="\r\n\r\n已启用"+(words.Checked?"文字口令":"")+(words.Checked&&play.Checked?"和":"")+(play.Checked?"画图、接龙":"")+"。可能以你的身份向其他人发送内容，题目由发红包的人指定。";
+            prompt+="\r\n\r\n是否按以上设置启动？";
+            if(MessageBox.Show(this,prompt,"启动自动领取",MessageBoxButtons.YesNo,MessageBoxIcon.Warning,MessageBoxDefaultButton.Button2)==DialogResult.Yes)Begin(false);
+        };
+        observe.Click+=delegate {Begin(true);};
+        stop.Click+=delegate {Halt();};
+        FormClosing+=delegate {closing=true;if(observer!=null)observer.Stop();Unregister();};
+        FormClosed+=delegate {tray.Visible=false;tray.Dispose();trayMenu.Dispose();};
+        Switch(false,false);DescribeMode();
+        Append("只观察模式不会点击控件或切换会话。开启自动抢前请核对选项。");
+        // Keep a single set of logical bounds. WinForms can scale individual
+        // anchored controls more than once during the first DPI layout.
+        float factor;
+        using(var g=Graphics.FromHwnd(IntPtr.Zero))factor=g.DpiX/96f;
+        if(factor!=1f){
+            var logical=page.Controls.Cast<Control>().SelectMany(c=>new[]{c}.Concat(c.Controls.Cast<Control>()))
+                            .Select(c=>new{Control=c,Rect=c.Bounds}).ToList();
+            ClientSize=page.Size=new Size((int)Math.Round(760*factor),(int)Math.Round(748*factor));
+            foreach(var item in logical){
+                var r=item.Rect;
+                item.Control.Bounds=Rectangle.Round(new RectangleF(r.X*factor,r.Y*factor,r.Width*factor,r.Height*factor));
+            }
+        }
+        ResumeLayout(true);
+    }
+    void DescribeMode(){
+        priority.Enabled=observer==null&&quiet.Checked&&protect.Checked&&follow.Checked;
+        if(!priority.Enabled)priority.Checked=false;
+        modeHint.ForeColor=priority.Checked||!quiet.Checked?Red:protect.Checked?Green:Gray;
+        modeHint.Text=priority.Checked?"切群会打断聊天，发送前请核对群名。":
+            !quiet.Checked?"展开模式可能改变焦点，聊天保护不可用。":
+            !protect.Checked?"开启聊天保护和自动打开会话后可选抢包优先。":
+            !follow.Checked?"自动打开会话已关闭，不主动切群。":"保护当前聊天，仅操作独立后台窗口或托盘。";
+        status.Text=priority.Checked?"抢包优先   ·   主窗口在前台或托盘时都可处理红包":
+            protect.Checked?"聊天保护   ·   展开的主窗口不切群":
+            quiet.Checked?"等待启动   ·   QQ 收进托盘后可静默检查":"等待启动   ·   请保持 QQ 窗口展开";
+        DescribeSweep(false);
+    }
+    void DescribeSweep(bool change){
+        wide.Enabled=quiet.Checked&&protect.Checked&&priority.Checked&&follow.Checked&&!observeRun;
+        always.Enabled=nested.Enabled=wide.Enabled&&wide.Checked;
+        string note=observeRun?"只观察不会翻页、切群或发送消息。":!wide.Enabled?"开启聊天保护、自动打开会话和抢包优先后可用。":
+            !wide.Checked?"列表巡检已关闭，仍检查 QQ 当前加载的内容。":
+            always.Checked?"也翻动 QQ 前台列表。指针停在会话栏时暂缓。":"自动检查后台和托盘，使用 QQ 时暂停翻页。";
+        if(nested.Enabled&&nested.Checked)note+=" 群助手仅在后台检查，可能清掉角标。";
+        rangeHint.Text=note;
+        if(change&&observer!=null&&!observeRun){
+            observer.SetSweep(wide.Enabled&&wide.Checked,always.Checked,nested.Checked);
+            Append(note);
+        }
+    }
+    protected override void SetVisibleCore(bool value){
+        if(startHidden&&value){
+            startHidden=false;
+            if(!IsHandleCreated)CreateHandle();
+            tray.Visible=true;
+            base.SetVisibleCore(false);return;
+        }
+        base.SetVisibleCore(value);
+    }
+    internal void Tuck(){
+        if(closing)return;
+        if(compatibility!=null&&!compatibility.IsDisposed)compatibility.Close();
+        tray.Visible=true;
+        Hide();
+    }
+    internal void Reveal(){
+        if(closing)return;
+        WindowState=FormWindowState.Normal;
+        Show();Activate();
+        tray.Visible=false;
+    }
+    void Set(Label label,Control host,int x,int y,int w,int h,float pt,bool bold) {
+        label.TextAlign=ContentAlignment.MiddleLeft;label.AutoEllipsis=true;
+        label.Font=new Font(Font.FontFamily,pt,bold?FontStyle.Bold:FontStyle.Regular);
+        label.SetBounds(x,y,w,h);(host==this?page:host).Controls.Add(label);
+    }
+    Label Caption(Control host,string s,int x,int y,int w,int h,float pt,Color c,bool bold){
+        var l=new Label{Text=s,ForeColor=c};Set(l,host,x,y,w,h,pt,bold);return l;
+    }
+    void Choice(CheckBox b,string s,int x,int y,bool initial) {
+        b.Text=s;b.Cursor=Cursors.Hand;b.Checked=initial;b.SetBounds(x,y,340,34);page.Controls.Add(b);
+    }
+    void MakeButton(Button b,string s,int x,int y,int w,int h,Color bg,Color fg) {
+        b.Text=s;b.SetBounds(x,y,w,h);b.BackColor=bg;b.ForeColor=fg;b.FlatStyle=FlatStyle.Flat;
+        b.FlatAppearance.BorderSize=0;b.Cursor=Cursors.Hand;
+        b.Font=new Font(Font.FontFamily,10F,FontStyle.Bold);page.Controls.Add(b);
+        b.EnabledChanged+=delegate{b.BackColor=b.Enabled?bg:Color.FromArgb(231,233,234);b.ForeColor=b.Enabled?fg:Gray;};
+    }
+    void PaintLog(object sender, DrawItemEventArgs e) {
+        if(e.Index<0||e.Index>=history.Items.Count)return;
+        string s=history.Items[e.Index].ToString();
+        Rectangle bounds=e.Bounds;
+        using(var fill=new SolidBrush(e.Index%2==0?Color.White:Color.FromArgb(250,250,249)))e.Graphics.FillRectangle(fill,bounds);
+        var rect=new Rectangle(bounds.X+8,bounds.Y,bounds.Width-16,bounds.Height);
+        TextRenderer.DrawText(e.Graphics,s,history.Font,rect,s.Contains("已显示到账")?Green:Ink,TextFormatFlags.Left|TextFormatFlags.VerticalCenter|TextFormatFlags.EndEllipsis|TextFormatFlags.NoPrefix);
+    }
+    void Append(string s) {
+        var line=DateTime.Now.ToString("HH:mm:ss")+"     "+s;
+        local.Enqueue(line);history.Items.Add(line);
+        if(history.Items.Count>100){history.Items.RemoveAt(0);local.Dequeue();}
+        history.TopIndex=Math.Max(0,history.Items.Count-history.ClientSize.Height/Math.Max(1,history.ItemHeight));
+    }
+    void Switch(bool active,bool dry){
+        observeRun=active&&dry;
+        receiptKey=null;dismissReceipt.Visible=false;hotkey.Visible=true;
+        quiet.Enabled=follow.Enabled=words.Enabled=skipFirst.Enabled=start.Enabled=observe.Enabled=!active;
+        play.Enabled=!active&&!quiet.Checked;
+        protect.Enabled=!active&&quiet.Checked;
+        priority.Enabled=!active&&quiet.Checked&&protect.Checked&&follow.Checked;
+        DescribeSweep(false);
+        trayStop.Enabled=stop.Enabled=active;
+        lamp.Text=active?(dry?"只观察":"自动领取"):"已停止";
+        tray.Text="红包助手 · "+lamp.Text;
+        lamp.BackColor=active?(dry?Ice:Clay):Color.FromArgb(225,231,233);
+        lamp.ForeColor=active?(dry?Blue:Red):Gray;
+        stop.BackColor=active?Ink:Color.FromArgb(228,230,231);stop.ForeColor=active?Color.White:Gray;
+    }
+    internal void Post(Action a) {
+        try{if(!closing&&IsHandleCreated&&!IsDisposed)BeginInvoke(new Action(delegate{if(!closing)a();}));}catch(InvalidOperationException){}
+    }
+    internal void UpdateState(Totals t) {
+        receiptKey=observer!=null&&!observeRun?t.ReceiptKey:null;
+        dismissReceipt.Visible=receiptKey!=null;hotkey.Visible=receiptKey==null;
+        int[] values={t.Cards,t.Visited,t.Attempts,t.Confirmed,t.Skipped};
+        for(int i=0;i<figures.Length;i++)figures[i].Text=values[i].ToString();
+        status.Text=t.Status;
+        details.Text=String.Format("{0} 条已加载会话   ·   免打扰标记 {1}   ·   预览变化 {2} 次（免打扰 {3} 次）   ·   检查 {4} ms",t.Rows,t.Muted,t.Updates,t.MutedUpdates,t.ScanMs);
+        if(t.Guarded)details.Text=String.Format("已保护 {0} 个窗口    ·    可用独立窗口 {1}    ·    托盘主窗口 {2}    ·    主窗口红包预览 {3}    ·    {4} ms",t.Protected,t.Separate,t.TrayReady,t.Deferred,t.ScanMs);
+        if(t.Priority)details.Text=String.Format("已加载 {0} 条会话   ·   免打扰标记 {1}   ·   预览变化 {2} 次   ·   扫描 {3} ms   ·   检查间隔 {4} ms",t.Rows,t.Muted,t.Updates,t.ScanMs,t.PeriodMs);
+        version.Text="QQNT "+t.Build+"    ·    "+t.Windows+" 个窗口    ·    列表外已加载 "+t.Buffered+" 条";
+        if(t.Wide){
+            if(t.Windows>0&&t.Status.StartsWith("抢包优先"))status.Text="抢包优先   ·   "+t.RangeState+"   ·   已完成 "+t.Rounds+" 轮";
+            details.Text=String.Format("当前 {0} 条   ·   累计会话 {1}   ·   免打扰标记 {2}   ·   群助手 {3}   ·   检查间隔 {4} ms",t.Rows,t.Seen,t.SeenMuted,t.SeenFolders,t.PeriodMs);
+            version.Text=t.Rounds==0?"会话按名称去重，包含群聊和私聊   ·   翻页 "+t.Pages+" 次":
+                String.Format("上轮 {0} 条   ·   用时 {1:0.0} 秒   ·   预览变化 {2} 次   ·   扫描 {3} ms",t.LastSize,t.LastSpan/1000.0,t.Updates,t.ScanMs);
+        }
+        if(receiptKey!=null)status.Text="QQ 有已到账的结果弹窗   ·   可收起后继续巡检";
+        string tip="红包助手 · "+lamp.Text+" · "+t.Status;
+        tip=tip.Substring(0,Math.Min(62,tip.Length));
+        if(tray.Text!=tip)tray.Text=tip;
+    }
+    internal void Begin(bool dry) {
+        if(observer!=null)return;
+        history.Items.Clear();local.Clear();Switch(true,dry);UpdateState(new Totals{Status="正在读取 QQ 窗口…"});
+        Append(dry?"正在观察，不点击、不发送。":"自动领取已开启。遇到支付或验证页面将停止处理该弹窗。");
+        registered=Win.RegisterHotKey(Handle,47,0x4003,0x77);
+        hotkey.Text=registered?"停止快捷键   Ctrl + Alt + F8":"快捷键被占用，请点「停止」";
+        var cfg=new Options{Quiet=quiet.Checked,Protect=quiet.Checked&&protect.Checked,ObserveOnly=dry,Words=words.Checked,Play=!quiet.Checked&&play.Checked,SkipFirst=skipFirst.Checked,Follow=follow.Checked,
+            Priority=quiet.Checked&&protect.Checked&&follow.Checked&&priority.Checked,
+            Sweep=!dry&&priority.Checked&&wide.Checked,SweepVisible=always.Checked,Folders=nested.Checked};
+        if(cfg.Priority)Append(dry?"观察主窗口和可用的独立聊天窗口。":"抢包优先会在打字时切群。发送前请核对群名。助手不改写普通输入框。");
+        else if(cfg.Protect)Append("前台和展开的主窗口受保护。独立窗口或在 QQ 内聊天时，不会发送文字口令。");
+        else if(cfg.Quiet)Append("静默模式只检查托盘中的 QQ。双击托盘里的助手图标可恢复窗口。");
+        if(cfg.Sweep)Append(rangeHint.Text);
+        var worker=new Observer(cfg);
+        observer=worker;
+        worker.Log=s=>Post(delegate {if(worker==observer)Append(s);});
+        worker.OnFrame=t=>Post(delegate {if(worker==observer)UpdateState(t);});
+        worker.Stopped=()=>Post(delegate{
+            if(worker==observer) {
+                observer=null;Switch(false,false);Unregister();
+                hotkey.Text="启动后可按 Ctrl + Alt + F8 停止";
+                status.Text="已停止   ·   保留本次记录";
+                Append("已停止。");
+            }
+        });
+        worker.Start();
+    }
+    void Unregister(){if(registered){Win.UnregisterHotKey(Handle,47);registered=false;}}
+    internal void Halt(){if(observer!=null){observer.Stop();stop.Enabled=false;status.Text="正在停止…";}}
+    protected override void WndProc(ref Message m){
+        if(m.Msg==0x0312 && m.WParam.ToInt32()==47)Halt();
+        base.WndProc(ref m);
+    }
+}
+internal static class Program {
+    [STAThread]
+    static void Main(string[] args){
+        bool owner;
+        using(var handle=new Mutex(true,@"Local\QQNative.EntryWatcher.1055173",out owner)){
+            Win.SetProcessDPIAware();Application.EnableVisualStyles();Application.SetCompatibleTextRenderingDefault(false);
+            const string request=@"Local\QQNative.Show.1055173";
+            if(!owner){
+                try{using(var show=EventWaitHandle.OpenExisting(request))show.Set();}
+                catch(WaitHandleCannotBeOpenedException){MessageBox.Show("助手正在运行。请从任务栏切换，或双击托盘中的红包助手图标。","红包助手");}
+                return;
+            }
+            using(var show=new EventWaitHandle(false,EventResetMode.AutoReset,request))
+            using(var form=new Dashboard(args.Contains("--tray"))){
+                var hwnd=form.Handle;
+                var listen=ThreadPool.RegisterWaitForSingleObject(show,(s,timeout)=>form.Post(form.Reveal),null,Timeout.Infinite,false);
+                try{Application.Run(form);}finally{listen.Unregister(null);}
+            }
+            handle.ReleaseMutex();
+        }
+    }
+}
+}
