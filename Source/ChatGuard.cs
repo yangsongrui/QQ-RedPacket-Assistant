@@ -11,7 +11,8 @@ internal sealed class ChatPermit {
     internal ChatGuard Guard;
     internal IntPtr Target,Front;
     internal int ProcessId;
-    internal bool Detached,InQQ,MainPriority,HasInput,YieldInput;
+    internal bool Detached,InQQ,MainPriority,HasInput,YieldInput,TopOnly,AtTop;
+    internal string TopPane;
     internal string Topic,FrontTopic;
     internal Node FrontTitle;
     internal HashSet<string> Reserved;
@@ -21,6 +22,9 @@ internal sealed class ChatPermit {
     }
     internal bool CanRoute(Operation op) {
         if(YieldInput)return false;
+        if(op==Operation.PhraseFill||op==Operation.PhraseSend)
+            return MainPriority&&!InQQ&&!Detached&&(op==Operation.PhraseSend||!HasInput);
+        if(TopOnly&&op==Operation.Session&&!AtTop)return false;
         if(op==Operation.DismissCredit)return MainPriority&&!InQQ&&!Detached;
         if(Detached)return op==Operation.Card||op==Operation.Open||op==Operation.Close;
         return op==Operation.Card||op==Operation.Session||op==Operation.Open||op==Operation.Close||
@@ -242,6 +246,7 @@ internal sealed class ChatGuard {
             if(permit.MainPriority) {
                 if(!Priority||permit.BlockedNow(page)||
                    !MainList(page)||NonChat(page)||Topic(page)!=permit.Topic)return false;
+                if(permit.TopOnly&&TopWatch.SublistOrChanging(page))return false;
                 if(page.Tray?!Win.TrayHidden(page.H):!Win.OnScreen(page.H))return false;
                 return permit.Topic.Length==0||TitleMatches(TitleNode(page),permit.Topic);
             }

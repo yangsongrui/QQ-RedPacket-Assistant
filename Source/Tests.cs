@@ -168,7 +168,14 @@ internal static class Tests {
         Verify(Rejected(Sample("拼手气红包","已被领完")),"real exhausted red packet");
         Verify(Steps(opt,Sample("普通红包"),pop,success)=="Card Open Close","common open claim close");
         Verify(Steps(opt,live,pop,success)=="Card Open Close","luck open claim close");
-        Verify(Steps(opt,Sample("专属红包"),pop)=="Card Open","designated eligible entry");
+        Verify(Rejected(Sample("专属红包")),"skip all designated cards, even eligible ones");
+        Verify(Rejected(Sample("给的专属红包","已被领完")),"designated style with empty recipient");
+        Verify(Rejected(Sample("QQ红包","给测试成员的专属红包")),"named recipient hidden behind a generic wallet title");
+        Verify(Rejected(Sample("普通红包","专 属\u200b红 包")),"split designated type overrides an ordinary tag");
+        Verify(Rejected(Sample("拼手气红包","定向红包"))&&Rejected(Sample("指定红包")),"all restricted recipient types excluded");
+        Verify(Rejected(Row("[QQ红包] 给群成员的专属红包"))&&Rejected(Row("[专属红包]")),"skip designated preview before switching");
+        Verify(Steps(opt,Sample("普通红包"),Modal("开","open-btn","","给小明的专属红包"))=="Card","late designated marker blocks Open");
+        Verify(Steps(opt,Sample("普通红包","","专属祝福"),pop)=="Card Open","unrelated greeting is not a designated type");
         Verify(Rejected(Sample("专属红包","不是发给你的")),"ineligible personal packet");
         Verify(Rejected(Sample("QQ红包","红包已过期")),"expired");
         Verify(Rejected(Sample("QQ红包","已领取")),"already claimed");

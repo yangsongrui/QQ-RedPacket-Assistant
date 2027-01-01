@@ -12,7 +12,7 @@ using System.Windows.Forms;
 [assembly: System.Reflection.AssemblyTitle("红包助手 · 原生电脑版 QQ")]
 [assembly: System.Reflection.AssemblyProduct("QQNative · 本地窗口助手（非官方）")]
 [assembly: System.Reflection.AssemblyDescription("仅操作原生 QQ 窗口中的红包控件，默认停止。")]
-[assembly: System.Reflection.AssemblyVersion("1.5.2.0")]
+[assembly: System.Reflection.AssemblyVersion("1.5.3.0")]
 
 namespace QQNative {
 internal class Dashboard:Form {
@@ -33,7 +33,9 @@ internal class Dashboard:Form {
     readonly Label stats=new Label(),reasons=new Label(),hot=new Label();
     readonly ToolTip tips=new ToolTip{ShowAlways=true,AutoPopDelay=16000};
     bool settingsPending,saveWarning;
-    readonly CheckBox wide=new CheckBox(),always=new CheckBox(),nested=new CheckBox();
+    readonly CheckBox topOnly=new CheckBox(),wide=new CheckBox(),always=new CheckBox(),nested=new CheckBox();
+    bool adjustingRange;
+    readonly CheckBox inlineWords=new CheckBox();
     readonly Label rangeHint=new Label();
     bool observeRun;
     readonly Label lamp=new Label(), status=new Label(),hotkey=new Label(),details=new Label(),version=new Label();
@@ -48,7 +50,7 @@ internal class Dashboard:Form {
     internal Dashboard(bool startInTray=false){
         SuspendLayout();
         startHidden=startInTray;
-        Text="红包助手 1.5.2  ·  原生电脑版 QQ";
+        Text="红包助手 1.5.3  ·  原生电脑版 QQ";
         StartPosition=FormStartPosition.CenterScreen;BackColor=Paper;ForeColor=Ink;
         Font=new Font("Microsoft YaHei UI",10f);
         AutoScaleMode=AutoScaleMode.None;
@@ -129,6 +131,10 @@ internal class Dashboard:Form {
         Choice(skipFirst,"忽略启动时已加载的卡片和预览",374,341,false);
         Choice(words,"允许发送红包指定的文字口令",26,377,false);
         Choice(play,"尝试画图和接龙（可能发消息）",374,377,false);
+        Choice(inlineWords,"仅在托盘用聊天框发送口令",374,377,false);
+        inlineWords.AccessibleDescription="允许 QQ 原生口令提示填入原本为空的聊天框。仅在托盘中逐字核对后点一次发送，不模拟回车。";
+        tips.SetToolTip(inlineWords,inlineWords.AccessibleDescription);
+        words.CheckedChanged+=delegate{DescribeWords(observer!=null);};
         Choice(priority,"抢包优先（允许主窗口切群）",26,412,false);
         Set(modeHint,this,374,412,360,34,9,false);modeHint.ForeColor=Gray;
         inputMode.Items.AddRange(new object[]{"始终优先切群","操作时暂缓","QQ 前台暂缓"});
@@ -147,12 +153,21 @@ internal class Dashboard:Form {
         };
         var sweepBox=new Panel{BackColor=Color.FromArgb(232,241,238)};
         sweepBox.SetBounds(26,452,708,66);sweepBox.Anchor=AnchorStyles.Left|AnchorStyles.Right|AnchorStyles.Top;page.Controls.Add(sweepBox);
-        wide.Text="全列表巡检";always.Text="允许前台巡检";nested.Text="巡检群助手";
-        wide.SetBounds(14,2,184,33);always.SetBounds(214,2,259,33);nested.SetBounds(497,2,192,33);
+        topOnly.Text="只守顶部";wide.Text="全列表巡检";always.Text="允许前台巡检";nested.Text="巡检群助手";
+        topOnly.SetBounds(14,2,141,33);wide.SetBounds(162,2,166,33);
+        always.SetBounds(338,2,186,33);nested.SetBounds(534,2,162,33);
         wide.Checked=true;
-        foreach(var b in new[]{wide,always,nested}){
+        foreach(var b in new[]{topOnly,wide,always,nested}){
             b.Cursor=Cursors.Hand;sweepBox.Controls.Add(b);
-            b.CheckedChanged+=delegate{DescribeSweep(true);};
+            b.CheckedChanged+=delegate(object sender,EventArgs e){
+                if(adjustingRange)return;
+                adjustingRange=true;
+                try{
+                    if(sender==topOnly&&topOnly.Checked)wide.Checked=always.Checked=nested.Checked=false;
+                    if(sender==wide&&wide.Checked)topOnly.Checked=false;
+                }finally{adjustingRange=false;}
+                DescribeSweep(true);
+            };
         }
         Set(rangeHint,sweepBox,13,32,684,31,9,false);rangeHint.ForeColor=Green;
         // Keep the two manual actions in separate, fixed positions. A new
@@ -206,14 +221,16 @@ internal class Dashboard:Form {
         var hint=Caption(this,"第三方自动化有账号受限风险。最小化可收进托盘，右键图标可停止，关闭窗口即退出。",26,766,710,37,9,Gray,false);
         hint.Anchor=AnchorStyles.Left|AnchorStyles.Bottom|AnchorStyles.Right;
         start.Click+=delegate {
-            string prompt=(priority.Checked?"抢包优先 · "+inputMode.Text+"。"+InputNotice()+"切换会话可能造成消息发错群。发送前请核对群名。助手不改写普通输入框，不模拟回车。":
+            string prompt=(priority.Checked?"抢包优先 · "+inputMode.Text+"。"+InputNotice()+"切换会话可能造成消息发错群。发送前请核对群名。助手不模拟回车。":
                 protect.Checked?"聊天保护会跳过前台和已展开的主窗口，只尝试操作后台独立聊天窗口及托盘主窗口。QQ 自身可能弹窗或改变焦点。":
                 quiet.Checked?"只在 QQ 收进托盘时尝试领取。展开 QQ 会暂停。":"将尝试领取已展开的 QQ 窗口中的红包，可能切换焦点。")+"\r\n第三方自动化可能导致账号功能受限。";
             if(follow.Checked)prompt+="\r\n\r\n已启用会话切换，可能改变当前对话并标为已读。";
+            if(priority.Checked&&topOnly.Checked)prompt+="\r\n\r\n只守主列表首屏，不向下翻、不进群助手。QQ 在后台或托盘时可回顶。未上浮到首屏的会话可能漏掉。";
             if(priority.Checked&&wide.Checked)prompt+="\r\n\r\n"+(always.Checked&&inputMode.SelectedIndex!=2?"全列表巡检会翻动前台、后台和托盘的 QQ 会话列表，暂缓切群时也会暂停翻页。":"全列表巡检会在 QQ 后台或收进托盘时翻动会话列表。")+
                 (nested.Checked?"巡检群助手可能清除未读角标或改变当前聊天。":"");
             if(words.Checked||play.Checked)prompt+="\r\n\r\n已启用"+(words.Checked?"文字口令":"")+(words.Checked&&play.Checked?"和":"")+(play.Checked?"画图、接龙":"")+"。可能以你的身份向其他人发送内容，题目由发红包的人指定。";
             else prompt+="\r\n\r\n文字口令、画图和接龙均已关闭，助手会跳过这些需要发消息的红包。";
+            if(inlineWords.Checked)prompt+="\r\n\r\n已单独允许托盘口令发送。仅 QQ 在托盘中且原聊天框为空时，可用 QQ 的提示填入口令，核对同一会话和原文后点击一次聊天发送按钮。中断后可能留下未发草稿。";
             prompt+="\r\n\r\n是否按以上设置启动？";
             if(MessageBox.Show(this,prompt,"启动自动领取",MessageBoxButtons.YesNo,MessageBoxIcon.Warning,MessageBoxDefaultButton.Button2)==DialogResult.Yes)Begin(false);
         };
@@ -245,11 +262,10 @@ internal class Dashboard:Form {
         quiet.Checked=loaded.Quiet;protect.Checked=loaded.Protect;follow.Checked=loaded.Follow;
         skipFirst.Checked=loaded.SkipFirst;words.Checked=loaded.Words;play.Checked=loaded.Play;
         priority.Checked=loaded.Priority;wide.Checked=loaded.Wide;always.Checked=loaded.Always;
-        nested.Checked=loaded.Nested;inputMode.SelectedIndex=loaded.InputMode;
+        nested.Checked=loaded.Nested;topOnly.Checked=loaded.TopOnly;inlineWords.Checked=loaded.InlineWords;inputMode.SelectedIndex=loaded.InputMode;
         if(invalid)Append("本机选项文件不可用或已损坏，已恢复默认选项。更改选项后会重新保存。");
-        // Attach only after loading. This also includes the three switches
-        // that can change while a worker is running.
-        foreach(var b in new[]{quiet,protect,follow,skipFirst,words,play,priority,wide,always,nested})
+        // Attach only after loading, including live range switches.
+        foreach(var b in new[]{quiet,protect,follow,skipFirst,words,play,priority,wide,always,nested,topOnly,inlineWords})
             b.CheckedChanged+=QueueSave;
         inputMode.SelectedIndexChanged+=QueueSave;
     }
@@ -266,7 +282,8 @@ internal class Dashboard:Form {
         settingsPending=false;
         var current=new LocalSettings{Quiet=quiet.Checked,Protect=protect.Checked,Follow=follow.Checked,
             SkipFirst=skipFirst.Checked,Words=words.Checked,Play=play.Checked,Priority=priority.Checked,
-            Wide=wide.Checked,Always=always.Checked,Nested=nested.Checked,InputMode=inputMode.SelectedIndex};
+            Wide=wide.Checked,Always=always.Checked,Nested=nested.Checked,TopOnly=topOnly.Checked,
+            InlineWords=inlineWords.Checked,InputMode=inputMode.SelectedIndex};
         bool ok=current.Save(LocalSettings.DefaultPath);
         if(!closing&&!ok&&!saveWarning)Append("无法保存选项。请检查本机应用数据目录的写入权限。");
         if(!closing&&ok&&saveWarning)Append("本机选项已重新保存。");
@@ -312,13 +329,22 @@ internal class Dashboard:Form {
         status.Text=protect.Checked?"聊天保护   ·   展开的主窗口不切群":
             quiet.Checked?"等待启动   ·   QQ 收进托盘后可静默检查":"等待启动   ·   请保持 QQ 窗口展开";
         DescribeInput(false);
+        DescribeWords(false);
         DescribeSweep(false);
+    }
+    void DescribeWords(bool active){
+        bool eligible=words.Checked&&quiet.Checked&&protect.Checked&&follow.Checked&&priority.Checked;
+        if(!eligible)inlineWords.Checked=false;
+        inlineWords.Visible=quiet.Checked;play.Visible=!quiet.Checked;
+        inlineWords.Enabled=eligible&&!active;
     }
     void DescribeSweep(bool change){
         wide.Enabled=quiet.Checked&&protect.Checked&&priority.Checked&&follow.Checked&&!observeRun;
-        nested.Enabled=wide.Enabled&&wide.Checked;
+        topOnly.Enabled=wide.Enabled;
+        nested.Enabled=wide.Enabled&&wide.Checked&&!topOnly.Checked;
         always.Enabled=nested.Enabled&&inputMode.SelectedIndex!=2;
         string note=observeRun?"只观察不会翻页、切群或发送消息。":!wide.Enabled?"开启聊天保护、自动打开会话和抢包优先后可用。":
+            topOnly.Checked?"只查首屏，不进群助手。QQ 在后台或托盘时可回顶，未上浮的会话可能漏掉。":
             !wide.Checked?"列表巡检已关闭，仍检查 QQ 当前加载的内容。":
             inputMode.SelectedIndex==2?"QQ 在前台时不翻页，转到后台后继续。":
             always.Checked?"也翻动 QQ 前台列表。暂缓切群时暂停翻页。":"自动检查后台和托盘，使用 QQ 时暂停翻页。";
@@ -326,7 +352,7 @@ internal class Dashboard:Form {
         rangeHint.Text=note;
         if(change)SetManualActions(receiptKey,null);
         if(change&&observer!=null&&!observeRun){
-            observer.SetSweep(wide.Enabled&&wide.Checked,always.Checked,nested.Checked);
+            observer.SetSweep(wide.Enabled&&wide.Checked,always.Checked,nested.Checked,topOnly.Enabled&&topOnly.Checked);
             Append(note);
         }
     }
@@ -387,7 +413,8 @@ internal class Dashboard:Form {
             (!manualDelay.IsRunning||manualDelay.ElapsedMilliseconds>=Math.Max(700,SystemInformation.DoubleClickTime+100));}
     }
     bool CanReturn {
-        get{return CanRequest&&receiptKey==null&&wide.Enabled&&wide.Checked&&nested.Enabled&&nested.Checked;}
+        get{return CanRequest&&receiptKey==null&&(topOnly.Enabled&&topOnly.Checked||
+                wide.Enabled&&wide.Checked&&nested.Enabled&&nested.Checked);}
     }
     void SetManualActions(string receipt,string folder){
         receiptKey=CanRequest?receipt:null;
@@ -403,6 +430,7 @@ internal class Dashboard:Form {
         play.Enabled=!active&&!quiet.Checked;
         protect.Enabled=!active&&quiet.Checked;
         priority.Enabled=!active&&quiet.Checked&&protect.Checked&&follow.Checked;
+        DescribeWords(active);
         DescribeInput(active);
         DescribeSweep(false);
         trayStop.Enabled=stop.Enabled=active;
@@ -417,7 +445,7 @@ internal class Dashboard:Form {
     }
     internal void UpdateState(Totals t) {
         ShowMeasures(t);
-        SetManualActions(t.ReceiptKey,t.Wide?t.FolderReturnKey:null);
+        SetManualActions(t.ReceiptKey,t.Wide||t.TopOnly?t.FolderReturnKey:null);
         int[] values={t.Cards,t.Visited,t.Attempts,t.Confirmed,t.Skipped};
         for(int i=0;i<figures.Length;i++)figures[i].Text=values[i].ToString();
         status.Text=t.Status;
@@ -434,6 +462,14 @@ internal class Dashboard:Form {
                 version.Text=String.Format("{0}   ·   最近回顶间隔 {1} ms   ·   扫描 {2} ms",
                     t.Rounds==0?"已翻页 "+t.Pages+" 次":String.Format("上轮 {0} 条 / {1:0.0} 秒",t.LastSize,t.LastSpan/1000.0),t.HeadGapMs,t.ScanMs);
         }
+        if(t.TopOnly){
+            if(t.Status.StartsWith("抢包优先")||t.Windows==0&&t.RangeState!="等待主列表")
+                status.Text="只守顶部   ·   "+t.RangeState;
+            details.Text=String.Format("首屏 {0} 条   ·   免打扰 {1} 条   ·   回顶 {2} 次   ·   扫描 {3} ms   ·   检查间隔 {4} ms",
+                t.Rows,t.Muted,t.TopReturns,t.ScanMs,t.PeriodMs);
+            version.Text="QQNT "+t.Build+"    ·    不向下翻页    ·    跳过群助手";
+        }
+        if(t.LastTiming.Length>0&&(t.TopOnly||!t.Wide||!wide.Checked))version.Text=t.LastTiming;
         if(receiptKey!=null)status.Text="QQ 有已到账的结果弹窗   ·   可收起后继续巡检";
         if(observer!=null&&!stop.Enabled)status.Text="正在停止…";
         string tip="红包助手 · "+lamp.Text+" · "+t.Status;
@@ -448,11 +484,12 @@ internal class Dashboard:Form {
         hotkey.Text=registered?"停止快捷键   Ctrl + Alt + F8":"快捷键被占用，请点「停止」";
         var cfg=new Options{Quiet=quiet.Checked,Protect=quiet.Checked&&protect.Checked,ObserveOnly=dry,Words=words.Checked,Play=!quiet.Checked&&play.Checked,SkipFirst=skipFirst.Checked,Follow=follow.Checked,
             Priority=quiet.Checked&&protect.Checked&&follow.Checked&&priority.Checked,InputMode=inputMode.SelectedIndex,
-            Sweep=!dry&&priority.Checked&&wide.Checked,SweepVisible=always.Checked,Folders=nested.Checked};
+            Sweep=!dry&&priority.Checked&&wide.Checked,SweepVisible=always.Checked,Folders=nested.Checked,
+            TopOnly=!dry&&priority.Checked&&topOnly.Checked,InlineWords=!dry&&inlineWords.Checked};
         if(cfg.Priority)Append(dry?"观察主窗口和可用的独立聊天窗口。":InputNotice()+"发送前请核对群名。");
         else if(cfg.Protect)Append("前台和展开的主窗口受保护。独立窗口或在 QQ 内聊天时，不会发送文字口令。");
         else if(cfg.Quiet)Append("静默模式只检查托盘中的 QQ。双击托盘里的助手图标可恢复窗口。");
-        if(cfg.Sweep)Append(rangeHint.Text);
+        if(cfg.Sweep||cfg.TopOnly)Append(rangeHint.Text);
         var worker=new Observer(cfg);
         observer=worker;
         worker.Log=s=>Post(delegate {if(worker==observer)Append(s);});

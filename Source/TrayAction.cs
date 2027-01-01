@@ -25,7 +25,7 @@ internal static class TrayAction {
     static bool Matches(IAccessible a, Node target) {
         if(!SameRect(Rect(a),target.R))return false;
         var action=(a.get_accDefaultAction(0)??"").Trim();
-        bool select=(target.Has("recent-contact-item")||Rules.IsPacketNode(target)||
+        bool select=(target.Has("recent-contact-item")||Rules.IsPacketNode(target)||target.Has("password-luckymoney-tip")||
             target.Has("list-back")&&target.All().Any(x=>x.Role=="Text"&&x.Text=="返回"))&&target.Role=="Group"&&
             (String.Equals(action,"select",StringComparison.OrdinalIgnoreCase)||action=="选择");
         if(!select&&!verbs.Contains(action,StringComparer.OrdinalIgnoreCase))return false;
@@ -115,8 +115,10 @@ internal static class TrayAction {
         }
         return results.Hits[0];
     }
-    internal static bool Execute(Surface s,Node target,Func<bool> abort,Action dispatch) {
+    internal static bool Execute(Surface s,Node target,Func<bool> abort,Action dispatch,Func<bool> finalCheck=null) {
         if(abort()||!s.Silent)return false;
+        if((target.Has("send-msg")||target.Has("password-luckymoney-tip"))&&
+           (finalCheck==null||!s.Tray||s.Permit==null||!s.Permit.MainPriority||s.Permit.Detached||s.Permit.InQQ))return false;
         var found=Resolve(s,target);
         if(found==null||abort()||!Matches(found,target)||!Win.CanUse(s))return false;
         // Recheck the original UI Automation node to reject recycled list rows.
@@ -125,6 +127,7 @@ internal static class TrayAction {
             var texts=target.All().Where(n=>n.Role=="Text"&&n.Text.Length>0).ToList();
             if(texts.Count<2||texts.Count>24||texts.Any(t=>t.El==null||(t.El.Current.Name??"").Trim()!=t.Text))return false;
         }
+        if(finalCheck!=null&&!finalCheck())return false;
         if(abort()||!Win.CanUse(s))return false;
         dispatch();
         try{found.accDoDefaultAction(0);}

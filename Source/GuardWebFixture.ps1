@@ -1,6 +1,6 @@
 param(
     [string]$SdkRoot,
-    [switch]$Diagnostics,[switch]$ShapeOnly,[switch]$RangeOnly
+    [switch]$Diagnostics,[switch]$ShapeOnly,[switch]$RangeOnly,[switch]$SpeedOnly
 )
 $ErrorActionPreference='Stop'
 if ([string]::IsNullOrWhiteSpace($SdkRoot)) { $SdkRoot=Join-Path $PSScriptRoot '..\WebViewSDK' }
@@ -12,4 +12,5 @@ Invoke-AssistantCompile -Integration -EntryPoint QQNative.GuardWebFixture -Outpu
 $testArgs=@()
 if ($Diagnostics) { $testArgs+='-v' }
 if ($RangeOnly) { $testArgs+='-range' }
+if ($SpeedOnly) { $testArgs+='-speed' }
 Invoke-AssistantTest -File 'GuardWebMock\GuardWebFixture.exe' -TestArguments $testArgs

@@ -11,6 +11,7 @@ internal sealed class Card {
     internal Kind Type;
     internal bool Done,Mobile,Own,Blocked;
     internal string Token,Hint;
+    internal InlinePhrase Phrase;
     internal string Caption {get{return Rules.Caption(Type);}}
 }
 internal sealed class Preview {
@@ -52,9 +53,17 @@ internal static class Rules {
     static readonly Regex Variant=new Regex(@"(?:^|[\[【\s：:])(?:QQ|群)?(?<name>语音口令|语音|朗读|文字口令|口令|暗号|画图|绘画|涂鸦|简笔画|成语接龙|接龙|特殊|任务|互动|答题|视频|表情|接力|游戏)红包(?=$|[\]】\s：:])",RegexOptions.Compiled);
     static readonly Regex NonClaimControl=new Regex(@"(?:^|[ _-])(?:voice|audio|record|microphone|passphrase|kouling|secret|word[-_]btn|idiom|chain|draw|drawing|canvas|paint|answer|send|submit|reply)(?:$|[ _-])",RegexOptions.Compiled|RegexOptions.IgnoreCase);
     static readonly Regex NonClaimPrompt=new Regex(@"^(?:(?:请说出|请朗读|请画出|请接龙|接龙|口令|暗号|题目)[：:]|(?:按住|长按|点击)(?:录音|说话|录制)$|发送$|提交$|回复$)",RegexOptions.Compiled);
-    internal static bool Ordinary(Kind k){return k==Kind.Common||k==Kind.Luck||k==Kind.Personal;}
-    internal static bool Unsupported(Kind k){return k==Kind.Other||k==Kind.Voice;}
+    internal static bool Ordinary(Kind k){return k==Kind.Common||k==Kind.Luck;}
+    internal static bool Unsupported(Kind k){return k==Kind.Other||k==Kind.Voice||k==Kind.Personal;}
+    // QQ sometimes splits "给…的专属红包" across adjacent text nodes or
+    // exposes a generic wallet label before the actual type. Exclusion wins.
+    internal static bool Personal(string text){
+        return !String.IsNullOrEmpty(text)&&(text.Contains("专")||text.Contains("指")||text.Contains("定"))&&
+            Regex.IsMatch(Regex.Replace(text,@"[\s\u200b-\u200f\u2060\ufeff]",""),
+                @"(?:专属|指定|定向)(?:的|个人|好友|成员|群成员|领取人|拼手气)?红包|(?:红包仅限|仅限指定)(?:本人|成员|好友|用户|领取人)");
+    }
     static Kind WithVariant(Kind initial,string text){
+        if(initial==Kind.Personal||Personal(text))return Kind.Personal;
         var marker=Variant.Match(text);
         if(!marker.Success)return initial;
         Kind type=TypeOf(marker.Groups["name"].Value+"红包");
@@ -65,6 +74,7 @@ internal static class Rules {
         return type;
     }
     internal static Kind TypeOf(string s) {
+        if(Personal(s))return Kind.Personal;
         if(Regex.IsMatch(s,"语音|朗读|读出口令|说出口令|说口令"))return Kind.Voice;
         if(Regex.IsMatch(s,"接龙"))return Kind.Chain;
         if(Regex.IsMatch(s,"画图|绘画|涂鸦|简笔画"))return Kind.Draw;
@@ -101,6 +111,7 @@ internal static class Rules {
             string label=words.FirstOrDefault(s=>IsMarker(s))??words.FirstOrDefault(s=>s.EndsWith("红包")&&s.Length<=12)??n.Text.Split(' ').FirstOrDefault()??"";
             string meta=String.Join(" ",words);
             var type=WithVariant(TypeOf(label),n.Text+" "+meta);
+            if(n.Match(@"(?:^|[ _-])(?:exclusive|designated|specific-recipient)(?:$|[ _-])"))type=Kind.Personal;
             bool done=End.IsMatch(n.Text+" "+meta)||n.Match(@"(?:expired|exhausted|has-received|opened|already-received|is-finished)");
             bool blocked=Dangerous(n.Text+" "+meta)||n.Match(@"payment|transfer|qrcode|captcha");
             bool mobile=IsMobile(n.Text+" "+meta);
@@ -117,7 +128,7 @@ internal static class Rules {
     internal static IEnumerable<Preview> Previews(Surface p){
         Dictionary<string,int> counts=null;
         bool mayRecall=p.Markers!=null&&p.Markers.Count>0&&p.Permit!=null&&p.Permit.MainPriority;
-        foreach(var row in p.Rows){
+        foreach(var row in p.WatchRows){
             if(!row.Clickable)continue;
             var texts=row.All().Where(n=>n.Role=="Text"&&n.Text.Length>0).ToArray();
             if(texts.Length<2)continue;
@@ -131,6 +142,7 @@ internal static class Rules {
             }
             if(match==null&&!mayRecall||!ChatGuard.RowPermitted(p,row))continue;
             var whole=String.Join(" ",texts.Skip(1).Select(x=>x.Text));
+            if(Personal(whole))continue;
             if(End.IsMatch(whole)||IsMobile(whole)||Risk.IsMatch(whole))continue;
             if(row.Parents().Any(v=>v.Has("chat-msg-area")))continue;
             string key=RowKey(p,row);
@@ -222,6 +234,9 @@ internal static class Rules {
                 dlg.Type=Kind.Voice;
             }
             if(Regex.IsMatch(t,@"^(?:发送接龙|提交接龙|接龙并领取|提交答案|提交画作|发送画作|提交绘画|发送语音口令|提交语音口令)$"))dlg.Submit=btn;
+        }
+        if(Personal(msg)||expected==Kind.Personal){
+            dlg.Type=Kind.Personal;dlg.Secret=dlg.Submit=dlg.Canvas=dlg.TextBox=null;
         }
         // A second action, an editor or a recording/sending control cannot be
         // turned into a normal claim by a child or sibling labelled "领取".

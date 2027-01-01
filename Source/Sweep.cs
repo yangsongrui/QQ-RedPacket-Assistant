@@ -275,9 +275,9 @@ internal sealed class ListScroll {
         }
         return rows>=3?Math.Max(1,Math.Min(2,(end-list.R.Top)/(double)list.R.Height)):1;
     }
-    internal static bool ActiveList(Surface p,Node list){
-        if(list==null||p.Permit==null||!p.Permit.MainPriority||p.Permit.YieldInput||p.Permit.Detached||!Win.CanRead(p)||!IsWindowEnabled(p.H))return false;
-        if(p.Elements.Any(n=>Rules.IsClose(n)||n.Has("context-menu")||n.Has("multi-select")||
+    internal static bool ActiveList(Surface p,Node list,bool observeHeld=false){
+        if(list==null||p.Permit==null||!p.Permit.MainPriority||p.Permit.YieldInput&&!observeHeld||p.Permit.Detached||!Win.CanRead(p)||!IsWindowEnabled(p.H))return false;
+        if(InlinePhrase.Visible(p)||p.Elements.Any(n=>Rules.IsClose(n)||n.Has("context-menu")||n.Has("multi-select")||
             n.Has("search-header")||n.Has("record-panel")||n.Has("search-result-item")||
             n.Role=="Edit"&&n.Focus&&n.Parents().Any(t=>t.Has("q-search")||t.Has("search-bar-input")||t.Has("search-input"))))return false;
 #if CHAT_MOCK
@@ -295,15 +295,21 @@ internal sealed class ListScroll {
         return Win.InWindow(p.H,pt)&&list.R.Contains(pt);
     }
     internal void Clear(){live=null;runtime="";pid=0;hwnd=IntPtr.Zero;}
-    bool Bind(Surface p,Node list,out double pos,out double view) {
+    bool Bind(Surface p,Node list,out double pos,out double view,bool observeHeld=false) {
         pos=view=0;
-        if(!ActiveList(p,list))return false;
+        if(!ActiveList(p,list,observeHeld))return false;
         if(live==null||p.H!=hwnd||p.Pid!=pid||runtime!=list.Runtime){
             Clear();
-            var root=UI.FromHandle(p.H);
-            if(root==null)return false;
-            var element=root.FindFirst(TreeScope.Descendants,new PropertyCondition(UI.ClassNameProperty,list.Css));
-            if(element==null||String.Join(".",element.GetRuntimeId())!=list.Runtime)return false;
+            // A freshly rebound live pane is already scoped to this window.
+            // Its current runtime, geometry and scroll properties are checked
+            // below in one batch, without searching the entire client again.
+            var element=p.Snapshot?null:list.El;
+            if(element==null){
+                var root=UI.FromHandle(p.H);
+                if(root==null)return false;
+                element=root.FindFirst(TreeScope.Descendants,new PropertyCondition(UI.ClassNameProperty,list.Css));
+                if(element==null||String.Join(".",element.GetRuntimeId())!=list.Runtime)return false;
+            }
             live=element;runtime=list.Runtime;pid=p.Pid;hwnd=p.H;
         }
         // Refresh all safety properties in one provider round trip. Never
@@ -331,7 +337,7 @@ internal sealed class ListScroll {
     }
     internal bool Read(Surface p,Node list,out double pos,out double view){
         pos=view=0;
-        try{return Bind(p,list,out pos,out view);}catch{Clear();return false;}
+        try{return Bind(p,list,out pos,out view,p.Snapshot&&p.Permit!=null&&p.Permit.TopOnly);}catch{Clear();return false;}
     }
     internal bool Move(Surface p,Node list,double target,Func<bool> stop){
         if(target<0||target>100||double.IsNaN(target)||stop()||live==null)return false;
@@ -488,7 +494,7 @@ internal sealed class FolderReturn {
     int epoch;
     bool seen;
     internal static bool Enabled(Options c){
-        return c.Sweep&&c.Folders&&c.Priority&&c.Quiet&&c.Follow&&c.Protect&&!c.ObserveOnly&&!c.Stopped();
+        return (c.TopOnly||c.Sweep&&c.Folders)&&c.Priority&&c.Quiet&&c.Follow&&c.Protect&&!c.ObserveOnly&&!c.Stopped();
     }
     internal static string Identity(Surface p){
         if(p==null||!p.Tray||p.Pid<=0||p.H==IntPtr.Zero||p.Permit==null||
@@ -758,6 +764,112 @@ internal sealed class FolderVisit {
 }
 
 namespace QQNative {
+// Exclusive first-viewport mode. A sublist never reaches the packet parser.
+// The only automatic navigation is an upward correction while QQ is idle in
+// the background. Each preview still needs a second, live first-page proof.
+internal sealed class TopWatch {
+    readonly Options cfg;
+    readonly Action<string> log;
+    readonly ListScroll bar=new ListScroll();
+    readonly FolderReturn manual=new FolderReturn();
+    long retry;
+    int failures;
+    internal TopWatch(Options options,Action<string> notify){cfg=options;log=notify;}
+    internal static bool Enabled(Options c){
+        return c.TopOnly&&c.Priority&&c.Quiet&&c.Protect&&c.Follow&&!c.ObserveOnly&&!c.Stopped();
+    }
+    internal void Clear(){
+        bar.Clear();manual.Clear();retry=0;failures=0;
+    }
+    internal static bool SublistOrChanging(Surface p){
+        return p==null||ListScroll.Switching(p)||p.Elements.Any(n=>n.Has("list-back")||
+            n.Live&&n.Role=="Text"&&Folders.Label(n.Text)&&
+            !n.Parents().Any(a=>a.Has("recent-contact-item")||a.Has("message")||
+                a.Has("chat-msg-area")||a.Has("chat-header__contact-name")));
+    }
+    internal static bool AtHead(double pos,double view){
+        return PagePlan.Valid(pos,view)&&pos<=Math.Min(.012,PagePlan.Step(view)*.06);
+    }
+    internal static bool BindRows(Surface p,Node list,double pos,double view){
+        p.TopRows=null;
+        if(p.Permit==null||!p.Permit.TopOnly||!p.Permit.MainPriority||p.Permit.Detached||
+           list==null||list!=ListScroll.Pane(p)||SublistOrChanging(p)||!AtHead(pos,view)||
+           view<99.95&&!ListScroll.Filled(p,list))return false;
+        var visible=p.Rows.Where(n=>n.Live&&!n.Offscreen&&n.R.IntersectsWith(list.R)&&n.Parents().Contains(list))
+            .OrderBy(n=>n.R.Top).ToArray();
+        if(visible.Length==0||Math.Abs(visible[0].R.Top-list.R.Top)>3||
+           p.Rows.Any(n=>n.R.Bottom<=list.R.Top&&n.Parents().Contains(list)&&!n.R.IsEmpty))return false;
+        p.TopRows=visible.Where(n=>!Folders.Label(Folders.Title(n))).ToArray();
+        return true;
+    }
+    internal static bool BindLive(Surface p){
+        var permit=p.Permit;
+        if(p.Snapshot||permit==null||!permit.TopOnly||!permit.AtTop||permit.YieldInput)return false;
+        var list=ListScroll.Pane(p);
+        double pos,view;
+        return list!=null&&permit.TopPane==list.Runtime&&new ListScroll().Read(p,list,out pos,out view)&&
+            BindRows(p,list,pos,view);
+    }
+    internal static bool MayReturn(Surface p,bool unsafeGap){
+        return !unsafeGap&&p!=null&&p.Permit!=null&&p.Permit.TopOnly&&p.Permit.MainPriority&&
+               !p.Permit.Detached&&!p.Permit.InQQ&&!p.Permit.YieldInput&&p.Permit.Target==p.H&&
+               p.Permit.ProcessId==p.Pid&&p.Permit.Front!=IntPtr.Zero&&p.Permit.Front!=p.H&&
+               !SublistOrChanging(p)&&!p.Elements.Any(Rules.IsClose);
+    }
+    void OfferReturn(Surface p,string request,Totals t){
+        if(!Enabled(cfg)||!manual.Current(cfg)||t.ReceiptKey!=null)return;
+        string id=FolderReturn.Identity(p);
+        if(id==null||!ListScroll.ActiveList(p,ListScroll.Pane(p)))return;
+        t.RangeState="已跳过群助手，可手动返回主列表";
+        if(!manual.Check(id,request,t))return;
+        bool sent=Folders.Invoke(p,FolderAction.Back,"",()=>!Enabled(cfg)||!manual.Current(cfg)||!Win.CanRead(p),id);
+        Clear();
+        t.RangeState=sent?"等待 QQ 返回主列表":"页面已变化，取消返回";
+        log(sent?"已按你的指令请求返回主列表。":"群助手页面已变化，未继续操作。");
+    }
+    internal void Frame(List<Surface> pages,WindowFlows flow,long now,bool unsafeGap=false){
+        var t=flow.T;
+        t.Wide=false;t.TopOnly=true;t.AtTop=false;t.RangeState="等待主列表";
+        var request=manual.Begin(cfg,t,now);
+        var mains=pages.Where(x=>x.Permit!=null&&x.Permit.MainPriority).Take(2).ToArray();
+        var p=mains.Length==1?mains[0]:null;
+        if(!Enabled(cfg)||p==null||SublistOrChanging(p)){
+            bar.Clear();
+            flow.Frame(pages.Where(x=>x.Permit!=null&&x.Permit.Detached&&!x.Permit.MainPriority).ToList(),now);
+            if(p!=null&&Enabled(cfg)){
+                bool inside=Folders.Inside(p);
+                t.RangeState=inside?"已跳过群助手，等待主列表":"等待列表切换完成";
+                if(inside&&!unsafeGap)OfferReturn(p,request,t);
+            }
+            return;
+        }
+        manual.Clear();
+        var permit=p.Permit;
+        permit.TopOnly=true;permit.AtTop=false;permit.TopPane=null;p.TopRows=null;
+        var pane=ListScroll.Pane(p);
+        double pos=0,view=0;
+        bool measured=pane!=null&&bar.Read(p,pane,out pos,out view);
+        if(measured&&BindRows(p,pane,pos,view)){
+            permit.AtTop=t.AtTop=true;permit.TopPane=pane.Runtime;
+            t.RangeState="正在检查首屏";retry=0;failures=0;
+        }else t.RangeState=!measured||AtHead(pos,view)?"等待首屏加载":
+            permit.InQQ?"QQ 在前台，暂不回顶":"列表偏离顶部，等待后台回顶";
+        // Visible cards and pending results do not depend on the position of
+        // the left pane. Process them before even considering a correction.
+        flow.Frame(pages,cfg.ElapsedMs==null?now:Math.Max(now,cfg.ElapsedMs()));
+        if(!measured||AtHead(pos,view)||view>=99.95||now<retry||flow.Occupied||flow.Busy(p)||
+           !MayReturn(p,unsafeGap)||ListScroll.PointerBusy(p,pane)||!ListScroll.Filled(p,pane))return;
+        Func<bool> stop=()=>!Enabled(cfg)||!manual.Current(cfg)||permit.InQQ||
+            !Win.CanRead(p)||permit.BlockedNow(p)||!p.Tray&&Win.MouseBusy;
+        if(stop())return;
+        // Do not hammer a provider which acknowledges a move but stays put.
+        bool sent=bar.Move(p,pane,0,stop);
+        retry=now+(++failures<=2?1500:12000);
+        if(sent){t.TopReturns++;t.RangeState="已请求回顶，等待首屏";}
+        else t.RangeState="暂时无法回顶，可手动移到顶部";
+    }
+}
+
 internal sealed class RangeScan {
     readonly Options cfg;
     readonly Action<string> log;
@@ -777,12 +889,12 @@ internal sealed class RangeScan {
         cfg=options;log=notify;folder=new FolderVisit(options,lastInput??Win.InputStamp);
     }
     internal static bool Allowed(Options options,Surface p){
-        return options.Sweep&&options.Quiet&&options.Protect&&options.Follow&&options.Priority&&
+        return !options.TopOnly&&options.Sweep&&options.Quiet&&options.Protect&&options.Follow&&options.Priority&&
            !options.ObserveOnly&&!options.Stopped()&&p!=null&&p.Permit!=null&&p.Permit.MainPriority&&
            !p.Permit.YieldInput&&!p.Permit.Detached&&(options.SweepVisible||!p.Permit.InQQ);
     }
-    void Clear(){
-        bar.Clear();outer.Reset();folder.Cancel();counts.Restart();head.Clear();ourScroll=false;manual.Clear();
+    internal void Clear(){
+        bar.Clear();outer.Reset();folder.Cancel();counts.Restart();head.Clear();ourScroll=false;manual.Clear();Recheck=false;
     }
     internal void CancelReturn(Totals t){
         folder.DropProof(lastList);

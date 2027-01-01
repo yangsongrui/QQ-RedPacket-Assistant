@@ -16,6 +16,8 @@ public sealed class LocalSettings {
     public bool Wide {get;set;}
     public bool Always {get;set;}
     public bool Nested {get;set;}
+    public bool TopOnly {get;set;}
+    public bool InlineWords {get;set;}
     public int InputMode {get;set;}
     public LocalSettings(){Quiet=Follow=Wide=true;InputMode=1;}
 
@@ -33,7 +35,8 @@ public sealed class LocalSettings {
     bool Valid {
         get {
             // Disabled sweep preferences can stay checked until re-enabled.
-            return InputMode>=0&&InputMode<=2&&(!Protect||Quiet)&&(!Play||!Quiet)&&(!Priority||(Quiet&&Protect&&Follow));
+            return InputMode>=0&&InputMode<=2&&(!Protect||Quiet)&&(!Play||!Quiet)&&(!Priority||(Quiet&&Protect&&Follow))&&
+                (!TopOnly||!Wide&&!Always&&!Nested)&&(!InlineWords||Words&&Priority&&Quiet&&Protect&&Follow);
         }
     }
     // Adler-32 catches accidental edits even when a damaged bit is still 0 or
@@ -45,9 +48,12 @@ public sealed class LocalSettings {
     }
     internal string Serialize(){
         bool[] values={Quiet,Protect,Follow,SkipFirst,Words,Play,Priority,Wide,Always,Nested};
-        var buffer=new StringBuilder("[QQNative]\nformat=1\n");
+        // Preserve the exact 1.5.0-1.5.2 format until the new mode is chosen.
+        bool extended=TopOnly||InlineWords;
+        var buffer=new StringBuilder(extended?"[QQNative]\nformat=2\n":"[QQNative]\nformat=1\n");
         for(int i=0;i<values.Length;i++)buffer.Append(Keys[i]).Append(values[i]?"=1\n":"=0\n");
         buffer.Append("inputMode=").Append(InputMode).Append('\n');
+        if(extended)buffer.Append(TopOnly?"topOnly=1\n":"topOnly=0\n").Append(InlineWords?"inlineWords=1\n":"inlineWords=0\n");
         string payload=buffer.ToString();
         return payload+"check="+Check(payload)+"\n";
     }
@@ -57,14 +63,16 @@ public sealed class LocalSettings {
         if(data.StartsWith("\uFEFF",StringComparison.Ordinal))data=data.Substring(1);
         data=data.Replace("\r\n","\n");
         string[] rows=data.Split('\n');
-        if(rows.Length!=Keys.Length+5)return new LocalSettings();
+        bool extended=rows.Length==Keys.Length+7;
+        if(!extended&&rows.Length!=Keys.Length+5)return new LocalSettings();
         string modeRow=rows[Keys.Length+2];
         if(modeRow.Length!="inputMode=0".Length)return new LocalSettings();
         int mode=modeRow[modeRow.Length-1]-'0';
         var v=new bool[Keys.Length];
         for(int i=0;i<Keys.Length;i++)v[i]=rows[i+2]==Keys[i]+"=1";
         var result=new LocalSettings{Quiet=v[0],Protect=v[1],Follow=v[2],SkipFirst=v[3],Words=v[4],
-            Play=v[5],Priority=v[6],Wide=v[7],Always=v[8],Nested=v[9],InputMode=mode};
+            Play=v[5],Priority=v[6],Wide=v[7],Always=v[8],Nested=v[9],InputMode=mode,
+            TopOnly=extended&&rows[Keys.Length+3]=="topOnly=1",InlineWords=extended&&rows[Keys.Length+4]=="inlineWords=1"};
         // Full canonical comparison rejects extra fields, invalid values,
         // missing rows, duplicates, unknown formats and mismatched checksums.
         if(!result.Valid||data!=result.Serialize())return new LocalSettings();

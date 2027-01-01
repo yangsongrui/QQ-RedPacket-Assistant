@@ -8,6 +8,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Automation;
 using System.Windows.Forms;
 using UI = System.Windows.Automation.AutomationElement;
@@ -17,13 +18,14 @@ namespace QQNative {
 internal class Node {
     internal string Text="", Css="", Role="", Id="", Runtime="";
     internal Rectangle R;
-    internal bool Live, Clickable, CanSet, Focus, Offscreen;
+    internal bool Live, Clickable, CanSet, Focus, Offscreen,ExactText;
     internal UI El;
     internal Node Parent;
     internal readonly List<Node> Kids = new List<Node>();
     internal readonly HashSet<string> Classes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
     internal Node(string cls, string text, string role, bool action) {
         Css=cls??""; Text=(text??"").Trim(); Role=role; Live=true; Clickable=action;
+        ExactText=Text==text;
         foreach(var c in Css.Split(' ')) if(c.Length>0) Classes.Add(c);
     }
     internal Node Add(Node child) { child.Parent=this; Kids.Add(child); return child; }
@@ -54,7 +56,7 @@ internal class Surface {
     internal Dictionary<string,RecentMarker> Markers;
     internal bool Silent {get{return Tray||Permit!=null;}}
     internal bool NoSend {get{return Permit!=null&&Permit.NoSend;}}
-    internal Surface WithPermit(ChatPermit permit){var copy=(Surface)MemberwiseClone();copy.Permit=permit;copy.snapshotRows=null;return copy;}
+    internal Surface WithPermit(ChatPermit permit){var copy=(Surface)MemberwiseClone();copy.Permit=permit;copy.snapshotRows=null;copy.TopRows=null;return copy;}
     internal Surface(Node root) {
         Root=root;Elements=root.All().ToList();
         Chat=Elements.Any(n=>n.Has("message")||n.Has("chat-func-bar")||n.Has("chat-input-area"));
@@ -68,6 +70,16 @@ internal class Surface {
             !n.R.IsEmpty && n.Runtime.Length>0;
     }
     internal bool Available(Node n){return n!=null&&(n.Live||BufferedRow(n));}
+    // A top-only run still needs all row identities to detect duplicates
+    // during live validation. Only the verified first viewport feeds the
+    // preview parser, change counters and marker history.
+    internal Node[] TopRows;
+    internal IEnumerable<Node> WatchRows {
+        get {
+            if(Permit==null||!Permit.TopOnly)return Rows;
+            return TopRows??Enumerable.Empty<Node>();
+        }
+    }
     Node[] snapshotRows;
     ChatPermit rowPermission;
     bool rowsInTray;
@@ -190,6 +202,9 @@ internal class Scanner {
     readonly Dictionary<IntPtr,long> dormant=new Dictionary<IntPtr,long>();
     readonly Dictionary<IntPtr,long> wasMain=new Dictionary<IntPtr,long>();
     long refreshed=-8000;
+    Task<Scanner> pendingDiscovery;
+    long requestedAt;
+    internal bool Prefetch;
     readonly Stopwatch watch=Stopwatch.StartNew();
     // Resolve the core that this exact process loaded. The launcher file version
     // may lag behind the active build. Do not infer identity from another PID.
@@ -226,9 +241,40 @@ internal class Scanner {
             Conflict("检测到多个 QQ 消息主窗口，请仅保留一个账号后重试。");
         return !Ambiguous;
     }
+    internal bool InstallDiscovery(Scanner result,long started,long now){
+        if(Ambiguous||result==null||started<=refreshed||started>now||now-started>=3000)return false;
+        // No window, permission, client object or UIA data crosses threads.
+        Pids.Clear();Pids.UnionWith(result.Pids);
+        Build=result.Build;Folder=result.Folder;DiscoveryIssue=result.DiscoveryIssue;
+        Ambiguous=result.Ambiguous;refreshed=started;
+        return true;
+    }
     internal void Refresh(){
-        if(Ambiguous||watch.ElapsedMilliseconds-refreshed<3000)return;
-        refreshed=watch.ElapsedMilliseconds;Pids.Clear();
+        if(Ambiguous)return;
+        long now=watch.ElapsedMilliseconds;
+        if(pendingDiscovery!=null&&pendingDiscovery.IsCompleted){
+            var done=pendingDiscovery;pendingDiscovery=null;
+            if(done.Status==TaskStatus.RanToCompletion&&InstallDiscovery(done.Result,requestedAt,now))return;
+        }
+        // Re-enumerating the loaded modules in all QQ processes can block
+        // the reader for a full frame. Prepare the next set early, keep the
+        // original three-second lifetime and fall back to synchronous checks
+        // if the work was late. The first discovery is always synchronous.
+        if(now-refreshed<3000){
+            if(Prefetch&&Snapshot&&Protect&&Pids.Count!=0&&pendingDiscovery==null&&now-refreshed>=2400){
+                requestedAt=now;
+                pendingDiscovery=Task.Run<Scanner>(delegate{
+                    try{
+                        var result=new Scanner();result.ReadProcesses();return result;
+                    }catch(Exception){return null;}
+                });
+            }
+            return;
+        }
+        refreshed=now;ReadProcesses();
+    }
+    void ReadProcesses(){
+        Pids.Clear();
         Build="未检测到";Folder="";DiscoveryIssue="";
         bool found=false,unreadable=false;
         int session;
@@ -322,9 +368,11 @@ internal class Scanner {
     internal static Surface ReadOne(IntPtr h,bool snapshot=false){
         int pid=Win.Owner(h);if(pid<=0)return null;
         bool tray=!Win.IsWindowVisible(h);
-        var root=UI.FromHandle(h);
-        if(root==null)return null;
-        var loaded=root.GetUpdatedCache(Cache(snapshot));
+        UI loaded;
+        // Get the root and requested properties in the same UIA operation.
+        // Discard both immediately after building this frame.
+        using(Cache(snapshot).Activate())loaded=UI.FromHandle(h);
+        if(loaded==null)return null;
         var n=Make(loaded,0,snapshot);
         if(n.R.Width<96 || n.R.Height<54)return null;
         if(tray==Win.IsWindowVisible(h)||Win.Owner(h)!=pid)return null;
@@ -335,12 +383,14 @@ internal class Scanner {
         var role=b.ControlType.ProgrammaticName.Substring(12);
         bool password=b.IsPassword,offscreen=b.IsOffscreen,allowed=b.IsEnabled&&!password;
         string name=(password||role=="Document"||role=="Window"||role=="Edit")?"":(b.Name??"");
-        if(name.Length>200)name=name.Substring(0,200);
+        bool truncated=name.Length>200;
+        if(truncated)name=name.Substring(0,200);
         var n=new Node(b.ClassName,name,role,(bool)a.GetCachedPropertyValue(UI.IsInvokePatternAvailableProperty)){
             El=snapshot?null:a,R=Win.Bounds(b.BoundingRectangle),Id=b.AutomationId??"",Focus=b.HasKeyboardFocus,
             Live=!offscreen&&allowed,Offscreen=offscreen&&allowed,
             CanSet=(bool)a.GetCachedPropertyValue(UI.IsValuePatternAvailableProperty)
         };
+        n.ExactText&=!truncated&&!password;
         n.Runtime=RuntimeOf(a);
         var children=!password&&depth<64?a.CachedChildren:null;
         if(children!=null)foreach(UI ch in children)n.Add(Make(ch,depth+1,snapshot));

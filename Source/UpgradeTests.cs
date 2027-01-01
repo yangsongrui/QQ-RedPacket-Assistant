@@ -288,6 +288,8 @@ internal static class UpgradeTests {
             int flows=FlowTests.Run(),hot=HotTests.Run(),settings=SettingsTests.Run();
             if(LatencyTests.Run()!=11)throw new Exception("Unexpected latency test count");
             if(PatrolTests.Run()!=27)throw new Exception("Unexpected patrol test count");
+            if(TopTests.Run()!=37)throw new Exception("Unexpected top-only test count");
+            if(InlineTests.Run()!=42)throw new Exception("Unexpected inline phrase test count");
             Console.WriteLine("Checked timing/input/paths={0} flows={1} hot={2} settings={3}",count,flows,hot,settings);
             if(count!=93||flows!=64||hot!=20||settings!=4)throw new Exception("Unexpected test count");
             return 0;

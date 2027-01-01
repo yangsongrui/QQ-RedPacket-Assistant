@@ -317,6 +317,19 @@ function visit(){
             passed=true;Console.WriteLine("PASS two hidden web windows, independent cards, chat UI tree and text selection.");
 #else
             passed=true;int ok=0;
+            if(Environment.GetCommandLineArgs().Contains("-speed")){
+                // Compare the two modes in the same WebView. Reverse the
+                // order each round, retaining even the slowest responses.
+                passed=await SweepCase("virtual");
+                string[] order={"arrivalOff","arrivalTop","directOff","directTop"};
+                for(int round=0;passed&&round<6;round++){
+                    foreach(string name in order){
+                        if(!await ArrivalCase(name)){passed=false;break;}
+                    }
+                    Array.Reverse(order);
+                }
+                return;
+            }
             bool rangeOnly=Environment.GetCommandLineArgs().Contains("-range");foreach(var item in Cases.Where(x=>!rangeOnly&&!Environment.GetCommandLineArgs().Contains("-priority"))){
                 bool current=await Exercise(front,item);
                 passed&=current;if(current)ok++;
@@ -338,7 +351,17 @@ function visit(){
                 passed&=current;if(current)ok++;
                 if(!current&&verbose)break;
             }
-            foreach(var name in new[]{"arrivalOff","arrivalOn","arrivalDuringMove"}){
+            foreach(var name in new[]{"bufferOnly","returnTop","skipFolder"}){
+                bool current=await TopCase(name);
+                passed&=current;if(current)ok++;
+                if(!current&&verbose)break;
+            }
+            foreach(var name in new[]{"phraseOk","phraseOff","phraseWrong","phraseMismatch","phraseTakeover","phraseToggle","phraseDraft","phraseNoResult","personal"}){
+                bool current=await PhraseCase(name);
+                passed&=current;if(current)ok++;
+                if(!current&&verbose)break;
+            }
+            foreach(var name in new[]{"arrivalOff","arrivalTop","directOff","directTop","arrivalOn","arrivalDuringMove"}){
                 bool current=await ArrivalCase(name);
                 passed&=current;if(current)ok++;
                 if(!current&&verbose)break;

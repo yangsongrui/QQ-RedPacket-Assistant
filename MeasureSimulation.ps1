@@ -10,6 +10,7 @@ $files=@('Window','ChatGuard','TrayAction','Rules','Actions','Puzzles','Sweep','
     ForEach-Object { Join-Path $core ($_+'.cs') }
 # The notification worker was added in 1.5. Both revisions use the same fixtures.
 if(Test-Path -LiteralPath (Join-Path $core 'Wake.cs')) { $files+=Join-Path $core 'Wake.cs' }
+if(Test-Path -LiteralPath (Join-Path $core 'InlinePhrase.cs')) { $files+=Join-Path $core 'InlinePhrase.cs' }
 $files+=Join-Path $PSScriptRoot 'Source\FlowTests.cs'
 $files+=Join-Path $PSScriptRoot 'Source\Timing.cs'
 $out=Join-Path $PSScriptRoot 'Results\Timing.exe'

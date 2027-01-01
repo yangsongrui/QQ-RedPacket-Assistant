@@ -7,10 +7,11 @@ using System.Threading;
 namespace QQNative {
 internal sealed class Options {
     internal readonly HotHistory Hot=new HotHistory();
+    internal readonly HashSet<string> PhraseAttempts=new HashSet<string>();
     internal volatile int InputMode;
-    internal bool ObserveOnly, Words, Play, SkipFirst, Quiet, Protect, Priority;
+    internal bool ObserveOnly, Words, InlineWords, Play, SkipFirst, Quiet, Protect, Priority;
     internal bool Follow=true;
-    internal volatile bool Sweep,SweepVisible,Folders;
+    internal volatile bool Sweep,SweepVisible,Folders,TopOnly;
     internal string DismissRequest;
     internal string FolderReturnRequest;
     internal int FolderEpoch;
@@ -23,20 +24,22 @@ internal sealed class Totals {
     // Count only accepted card-open requests. A preview, a skipped card, an
     // observation and a manual receipt dismissal are never attempts.
     internal int HotChats,Ended,Phone,Limited,Unclear;
-    internal int SkipEnded,SkipPhone,SkipRisk,SkipMode,SkipChanged,PreviewTimeout;
+    internal int SkipEnded,SkipPhone,SkipRisk,SkipMode,SkipChanged,PreviewTimeout,SkipPersonal;
     internal int NotOpened {get{return SkipEnded+SkipPhone+SkipRisk+SkipMode+SkipChanged;}}
     internal string BeforeOpen {
         get {return "开卡前跳过 "+NotOpened+" 次，结束 "+SkipEnded+"，需手机 "+SkipPhone+
-            "，安全提示 "+SkipRisk+"，玩法受限 "+SkipMode+"，界面变化 "+SkipChanged;}
+            "，安全提示 "+SkipRisk+"，玩法受限 "+SkipMode+(SkipPersonal>0?"（含专属 "+SkipPersonal+"）":"")+"，界面变化 "+SkipChanged;}
     }
     internal string Breakdown {
         get {return "已请求开卡 "+Attempts+" 次，确认到账 "+Confirmed+" 次，等待结果 "+
             Math.Max(0,Attempts-Confirmed-Unconfirmed)+" 次。\n"+
             "开卡后未确认 "+Unconfirmed+" 次，结束 "+Ended+"，需手机 "+Phone+"，限制 "+Limited+"，未明 "+Unclear+"。\n"+
             BeforeOpen+"。\n切群后未匹配到可操作卡片 "+PreviewTimeout+" 次。预览可能过期或重复，不计入开卡次数。"+
-            (HeadGapMs>0?"\n主列表最近回顶间隔 "+HeadGapMs+" 毫秒，本次最长 "+PeakHeadMs+" 毫秒。\n红包各阶段耗时请看运行记录。":"");}
+            (!TopOnly&&HeadGapMs>0?"\n主列表最近回顶间隔 "+HeadGapMs+" 毫秒，本次最长 "+PeakHeadMs+" 毫秒。":"")+
+            (LastTiming.Length>0?"\n"+LastTiming+"\n从助手首次识别开始计时，含窗口刷新和验证时间。":"");}
     }
     internal long CreditMs;
+    internal string LastTiming="";
     internal string LastReason="";
     internal int Unconfirmed {get{return Ended+Phone+Limited+Unclear;}}
     internal string StatsLine {
@@ -61,7 +64,8 @@ internal sealed class Totals {
     internal int Protected,Separate,TrayReady,Deferred;
     internal bool Guarded,Priority;
     internal int PeriodMs,HeadGapMs,PeakHeadMs;
-    internal bool Wide;
+    internal bool Wide,TopOnly,AtTop;
+    internal int TopReturns;
     internal int Seen,SeenMuted,Pages,Rounds,LastSpan,LastSize,LastMuted,SeenFolders;
     internal string RangeState="";
     internal string ReceiptKey;
@@ -81,7 +85,9 @@ internal sealed class WindowFlows {
     readonly Flow legacy;
     internal readonly Totals T;
     internal bool Occupied {get{return legacy!=null?legacy.Occupied:slots.Values.Any(x=>x.Flow.Occupied);}}
+    internal bool AwaitingChat {get{return legacy==null&&slots.Values.Any(x=>x.Flow.AwaitingChat);}}
     internal bool FreshNeeded {get;private set;}
+    internal bool FastFollow {get;private set;}
     // Re-evaluate the live preview immediately before entering a folder.
     // Stale or disabled previews cannot block every pass of the sublist.
     internal bool BeforeFolder(Preview r){
@@ -108,17 +114,20 @@ internal sealed class WindowFlows {
         T.Limited+=scale*f.Limited;T.Unclear+=scale*f.Unclear;
         T.SkipEnded+=scale*f.SkipEnded;T.SkipPhone+=scale*f.SkipPhone;T.SkipRisk+=scale*f.SkipRisk;
         T.SkipMode+=scale*f.SkipMode;T.SkipChanged+=scale*f.SkipChanged;T.PreviewTimeout+=scale*f.PreviewTimeout;
+        T.SkipPersonal+=scale*f.SkipPersonal;
     }
     void Update(Slot s, List<Surface> pages,long now,bool finish=false){
         var f=s.Flow;int previous=f.T.Unconfirmed;Count(f.T,-1);
+        f.T.LastTiming="";
         try{if(finish)f.End();else if(pages==null)f.Pause(now);else f.Frame(pages,now);}
         finally{
             Count(f.T,1);
             if(f.T.Unconfirmed>previous)T.LastReason=f.T.LastReason;
+            if(f.T.LastTiming.Length>0)T.LastTiming=f.T.LastTiming;
         }
     }
     internal void Frame(List<Surface> pages,long now){
-        FreshNeeded=false;
+        FreshNeeded=FastFollow=false;
         if(cfg.Stopped())return;
         cfg.Hot.Observe(pages,now,cfg.Words);T.HotChats=cfg.Hot.Count(now);
         if(legacy!=null){legacy.Frame(pages,now);return;}
@@ -141,6 +150,7 @@ internal sealed class WindowFlows {
             // Get a new snapshot before spending another provider call on
             // navigation, including after a rejected call in another window.
             FreshNeeded|=f.Tried||f.HoldSweep;
+            FastFollow|=f.FastFollow;
             if(canRecover&&!f.Occupied&&!f.Tried&&!p.Permit.YieldInput&&p.Permit.MainPriority&&p.Elements.Any(Rules.IsClose)){
                 var receipt=Rules.Dialog(p,Kind.Common);
                 var key=Rules.ReceiptKey(p,receipt);
@@ -161,7 +171,7 @@ internal sealed class WindowFlows {
         }
     }
     internal void Pause(long now){
-        FreshNeeded=false;
+        FreshNeeded=FastFollow=false;
         if(legacy!=null){legacy.Pause(now);return;}
         T.ReceiptKey=null;Interlocked.Exchange(ref cfg.DismissRequest,null);
         foreach(var s in slots.Values)Update(s,null,now);
@@ -190,6 +200,7 @@ internal class Flow {
     readonly Dictionary<string,long> cardSeen=new Dictionary<string,long>();
     long previewAt,sessionAt,originAt,openedAt,claimAt;
     bool viaPreview;
+    bool checkDraft;
     readonly Dictionary<string,string> lastStamp=new Dictionary<string,string>();
     Dictionary<string,int> signatures=new Dictionary<string,int>();
     HashSet<string> mutedLast=new HashSet<string>();
@@ -203,12 +214,14 @@ internal class Flow {
     bool acted,blockSend,beforeDispatch,cardEnded,awaiting,changedOnHold;
     internal bool Tried {get;private set;}
     internal bool HoldSweep {get;private set;}
+    internal bool FastFollow {get;private set;}
     long endedAt;
     string verifyOpen="";
     internal Flow(Options o,IActions operations,Action<string> log){
         cfg=o;io=operations;info=log;
     }
     internal bool Occupied {get{return pending!=null||opening.Length>0;}}
+    internal bool AwaitingChat {get{return pending==null&&opening.Length>0&&!Tried;}}
     void Note(string key,string what,long now,int limit) {
         long prior;if(alerts.TryGetValue(key,out prior)&&now-prior<limit)return;
         alerts[key]=now;info(what);
@@ -235,6 +248,11 @@ internal class Flow {
             "见卡→开卡 "+(openedAt-originAt);
         line+=claimAt<0?" → "+outcome+" "+(end-openedAt):
             " → 拆领 "+(claimAt-openedAt)+" → "+outcome+" "+(end-claimAt);
+        if(outcome=="到账"){
+            long sent=claimAt<0?openedAt:claimAt;
+            T.LastTiming="最近到账 · "+(viaPreview?"预览":"见卡")+"到"+(claimAt<0?"开卡 ":"拆领 ")+
+                (sent-originAt)+" ms · 等待到账 "+(end-sent)+" ms · 共 "+(end-originAt)+" ms";
+        }
         info("共 "+(end-originAt)+" 毫秒 · "+line);
     }
     enum Miss { Ended,Phone,Risk,Disabled,Changed,Timeout,Unclear,Stopped }
@@ -269,7 +287,8 @@ internal class Flow {
     internal bool Handled(Preview r){return rows.ContainsKey(r.Stamp);}
     internal static bool Followable(Options cfg,Preview r){
         if(Rules.Ordinary(r.Type))return true;
-        if(r.Type==Kind.Secret)return cfg.Words&&(!r.Page.NoSend||r.Page.Permit!=null&&r.Page.Permit.MainPriority);
+        if(r.Type==Kind.Secret)return cfg.Words&&(!cfg.InlineWords||r.Page.Tray&&InlinePhrase.Enabled(cfg))&&
+            (!r.Page.NoSend||r.Page.Permit!=null&&r.Page.Permit.MainPriority);
         return (r.Type==Kind.Chain||r.Type==Kind.Draw)&&cfg.Play&&!cfg.Quiet;
     }
     List<Preview> TrackMarkers(List<Surface> pages,long now){
@@ -304,7 +323,7 @@ internal class Flow {
         var current=new Dictionary<string,int>();
         var muted=new HashSet<string>();
         T.Rows=0;T.Muted=0;T.Buffered=0;
-        foreach(var page in pages)foreach(var row in page.Rows){
+        foreach(var page in pages)foreach(var row in page.WatchRows){
             T.Rows++;if(page.BufferedRow(row))T.Buffered++;
             bool dnd=row.All().Any(n=>n.Has("no-disturb-icon"));
             if(dnd)T.Muted++;
@@ -321,7 +340,7 @@ internal class Flow {
         signatures=current;mutedLast=muted;
     }
     internal void Pause(long now){
-        Tried=HoldSweep=false;
+        Tried=HoldSweep=FastFollow=false;
         if(Occupied) {
             if(pending!=null)StandDown(now,"QQ 已展开或窗口状态发生变化，已取消待处理操作。",result==null,Miss.Changed);
             opening="";waitForChat=0;
@@ -339,7 +358,10 @@ internal class Flow {
         // using a pre-call snapshot; a retry requires the next scan.
         Tried=true;
         try{
-            if(io.Run(op,p,n,pending,box,extra)){T.Actions++;return true;}
+            if(io.Run(op,p,n,pending,box,extra)){
+                T.Actions++;FastFollow=op==Operation.Session||op==Operation.Card;
+                return true;
+            }
             var state=io as IDispatchState;
             beforeDispatch=cfg.Priority&&state!=null&&!state.Dispatched&&!cfg.Stopped();
         }catch(Exception){}
@@ -351,7 +373,7 @@ internal class Flow {
             n.Has("chat-input-area") && n.All().Any(t=>t.Live&&t.Role=="Text"&&t.Text.Length>0&&t.Parents().Any(a=>a.Has("ck-editor__editable")))));
     }
     internal void Frame(List<Surface> pages,long now) {
-        Tried=HoldSweep=false;
+        Tried=HoldSweep=FastFollow=false;
         if(cfg.Stopped())return;
         pages=pages.Where(p=>p.Silent==cfg.Quiet&&(!cfg.Protect||p.Permit!=null)).ToList();
         if(cfg.Quiet&&(pages.Count==0||pending!=null&&!pages.Any(p=>p.Pid==pending.Page.Pid&&p.H==pending.Page.H))){
@@ -379,6 +401,16 @@ internal class Flow {
             if(!initial||!cfg.SkipFirst)return;
         }
         if(pending!=null){Advance(pages,now);if(Tried||pending!=null)return;}
+        if(checkDraft){
+            if(pages.Any(ChatGuard.HasContent)){
+                T.Status="口令操作已暂停，请核对输入框";HoldSweep=true;return;
+            }
+            checkDraft=false;
+        }
+        if(pages.Any(InlinePhrase.Visible)){
+            T.Status="已有口令提示，等待手动处理";HoldSweep=true;
+            Note("oldPhrase","已跳过先前打开的口令提示，不接管原有内容。",now,30000);return;
+        }
         if(now<next||T.Windows==0){HoldSweep=cfg.Priority&&now<next;return;}
         if(cfg.Priority&&opening.Length>0&&!pages.Any(Reached)){
             T.Status="等待切换到红包会话";
@@ -394,7 +426,7 @@ internal class Flow {
         var previews=cached??(cfg.Follow?pages.SelectMany(p=>Rules.Previews(p)).ToList():new List<Preview>());
         if(cfg.Follow) {
             var seenRows=new HashSet<string>(previews.Select(x=>x.Key));
-            foreach(var p in pages)foreach(var row in p.Rows) {
+            foreach(var p in pages)foreach(var row in p.WatchRows) {
                 var key=Rules.RowKey(p,row);
                 string earlier;
                 if(!seenRows.Contains(key)&&lastStamp.TryGetValue(key,out earlier)) {
@@ -406,6 +438,10 @@ internal class Flow {
         }
         if(initial){
             initial=false;
+            if(cfg.InlineWords&&!cfg.ObserveOnly){
+                foreach(var c in cards.Where(x=>x.Type==Kind.Secret))used[c.Token]=now;
+                foreach(var r in previews.Where(x=>x.Type==Kind.Secret))rows[r.Stamp]=now;
+            }
             if(cfg.SkipFirst) {
                 foreach(var c in cards)used[c.Token]=now;
                 foreach(var r in previews)rows[r.Stamp]=now;
@@ -414,8 +450,13 @@ internal class Flow {
         }
         foreach(var p in pages.Where(x=>x.Elements.Any(Rules.IsClose)))
             Note("open"+p.H,"已有红包弹窗，等待你关闭后继续检查这个窗口。",now,45000);
+        bool skippedPersonal=false;
         foreach(var c in cards){
             if(used.ContainsKey(c.Token))continue;
+            if(c.Type==Kind.Personal){
+                used[c.Token]=now;T.Cards++;T.Skipped++;T.SkipMode++;T.SkipPersonal++;skippedPersonal=true;
+                Note("personal","专属红包 · 已跳过，不开卡。",now,5000);continue;
+            }
             if(c.Done||c.Mobile||c.Blocked||Rules.Unsupported(c.Type)) {
                 used[c.Token]=now;T.Cards++;T.Skipped++;
                 if(c.Done)T.SkipEnded++;else if(c.Blocked)T.SkipRisk++;else if(c.Mobile)T.SkipPhone++;else T.SkipMode++;
@@ -425,12 +466,25 @@ internal class Flow {
                 if(!c.Box.Clickable)Note("noclick","发现卡片，QQ 未提供调用能力，未点击。",now,15000);
                 continue;
             }
+            if(c.Type==Kind.Secret&&cfg.InlineWords&&!c.Page.Tray){
+                Note("notTray","口令红包 · 仅 QQ 在系统托盘时可核对发送。",now,15000);continue;
+            }
             if(c.Type==Kind.Secret&&cfg.Words&&c.Page.NoSend&&c.Page.Permit!=null&&c.Page.Permit.MainPriority) {
                 Note("draftPhrase","口令红包 · 当前有草稿或不能确认输入框为空，暂不发送。",now,20000);continue;
             }
             if(c.Type==Kind.Secret&&(!cfg.Words||c.Page.NoSend) || (c.Type==Kind.Chain||c.Type==Kind.Draw)&&(!cfg.Play||cfg.Quiet)) {
                 T.SkipMode++;
                 T.Cards++;used[c.Token]=now;T.Skipped++;Note("off"+c.Caption,c.Caption+(c.Type==Kind.Secret&&c.Page.NoSend?" · 聊天保护期间不发送口令。":cfg.Quiet&&c.Type!=Kind.Secret?" · 静默模式跳过这类操作。":" · 需要单独启用相应玩法。"),now,6000);continue;
+            }
+            if(c.Type==Kind.Secret&&cfg.InlineWords&&!cfg.ObserveOnly){
+                c.Phrase=InlinePhrase.Enabled(cfg)?InlinePhrase.Start(c.Page,c):null;
+                if(c.Phrase==null){
+                    Note("unsafePhrase","口令红包 · 未核对到唯一会话、安全口令和空输入框，未操作。",now,15000);continue;
+                }
+                if(cfg.PhraseAttempts.Contains(c.Phrase.Key)||cfg.PhraseAttempts.Count>=2048){
+                    used[c.Token]=now;T.Cards++;T.SkipMode++;T.Skipped++;
+                    Note("repeatPhrase","本次运行已处理过相同会话的这句口令或达到上限，未重复发送。",now,15000);continue;
+                }
             }
             used[c.Token]=now;T.Cards++;
             if(cfg.ObserveOnly){info("观察到"+c.Caption+"卡片，未点击。");continue;}
@@ -452,6 +506,7 @@ internal class Flow {
             }
             T.Attempts++;awaiting=true;opening="";info(c.Caption+" · 已请求打开卡片，等待 QQ 返回。");return;
         }
+        if(skippedPersonal&&opening.Length>0)opening="";
         if(opening.Length>0){if(now<waitForChat){T.Status="等待会话加载红包卡片";return;}
             T.PreviewTimeout++;Note("no-card","会话已切换，未识别到可操作的新卡片。",now,5000);opening="";}
         if(!cfg.Follow)return;
@@ -464,6 +519,7 @@ internal class Flow {
         }
         foreach(var r in previews) {
             if(rows.ContainsKey(r.Stamp))continue;
+            if(cfg.InlineWords&&r.Type==Kind.Secret&&!r.Page.Tray)continue;
             if(!Followable(cfg,r)){
                 rows[r.Stamp]=now;continue;
             }
@@ -547,6 +603,41 @@ internal class Flow {
         bool sent=Run(Operation.Close,page,current.Close,current,"");
         nextClose=now+(sent?450:220);
     }
+    void ChatPhrase(Surface page,long now){
+        var proof=pending.Phrase;
+        if(!InlinePhrase.Enabled(cfg)||proof==null||proof.Spent||!page.Tray||
+           !proof.Filled&&(blockSend||page.NoSend)){
+            StandDown(now,"口令红包 · QQ 要求通过聊天框领取，当前没有可用的托盘口令权限。",true,Miss.Disabled);return;
+        }
+        if(proof.Filled&&now-proof.FilledAt>1500||!proof.Filled&&now-started>2250){
+            StandDown(now,"未及时核对口令，未发送。请检查是否留有草稿。",true,Miss.Timeout);return;
+        }
+        if(proof.Filled&&!ChatGuard.HasContent(page))return;
+        var op=proof.Filled?Operation.PhraseSend:Operation.PhraseFill;
+        var target=proof.Target(page,pending,op);
+        if(target==null){
+            StandDown(now,"口令红包 · 会话、控件或文字与开卡时不一致，未发送。",true,Miss.Changed);return;
+        }
+        if(!proof.Filled){
+            // Spend the per-run allowance before any uncertain renderer call.
+            if(!cfg.PhraseAttempts.Add(proof.Key)){
+                StandDown(now,"已处理这句口令，未重复操作。",true,Miss.Disabled);return;
+            }
+            checkDraft=true;
+            if(!Run(op,page,target,null,pending.Hint)){
+                StandDown(now,"无法确认 QQ 的口令填入操作，未请求发送。",true,Miss.Changed);return;
+            }
+            proof.Filled=true;proof.FilledAt=Completed(now);
+            T.Status="等待 QQ 填入口令，核对后再发送";return;
+        }
+        bool sent=Run(op,page,target,null,pending.Hint);
+        proof.Spent=true;
+        if(!sent){
+            StandDown(now,"无法确认口令发送结果，已停止且不重试。请检查输入框。",true,Miss.Changed);return;
+        }
+        acted=true;submitted=Completed(now);
+        info("已核对托盘会话和口令，已请求发送一次，等待 QQ 结果。");
+    }
     void Advance(List<Surface> pages,long now){
         var page=pages.FirstOrDefault(p=>p.Pid==pending.Page.Pid&&p.H==pending.Page.H);
         if(cfg.Protect&&page!=null) {
@@ -570,6 +661,9 @@ internal class Flow {
         }
         Popup dlg=Rules.Dialog(page,pending.Type);
         if(dlg==null){
+            if(!acted&&pending.Type==Kind.Secret&&(InlinePhrase.Visible(page)||pending.Phrase!=null&&pending.Phrase.Filled)){
+                ChatPhrase(page,now);return;
+            }
             var updated=Rules.Cards(page).FirstOrDefault(x=>x.Box.Runtime==pending.Box.Runtime && pending.Box.Runtime.Length>0);
             // QQNT may change the chat card first and render the receipt later.
             // Only wait for the result from this point on. Never claim again.
@@ -579,10 +673,13 @@ internal class Flow {
                 if(now-endedAt>=2600)StandDown(now,"卡片已结束，没有独立到账提示，不计入成功。",false);
                 return;
             }
-            if(acted&&now-submitted>750||!acted&&now-started>2250)StandDown(now,acted?"弹窗已消失，未确认到账。":"未发现可识别的领取弹窗，未确认到账。",false,acted?Miss.Unclear:Miss.Timeout);
+            if(acted&&now-submitted>(pending.Phrase==null?750:2800)||!acted&&now-started>2250)StandDown(now,acted?"未见到账提示，未重复提交。":"未发现可识别的领取弹窗，未确认到账。",false,acted?Miss.Unclear:Miss.Timeout);
             return;
         }
         if(dlg.Blocked) {StandDown(now,"出现支付、验证或风险提示，不再操作该弹窗。",true,Miss.Risk);return;}
+        if(dlg.Type==Kind.Personal&&!dlg.Claimed&&!dlg.Done&&!dlg.Mobile){
+            StandDown(now,"弹窗标明专属红包，未点击领取。",true,Miss.Disabled);return;
+        }
         if(dlg.Claimed||dlg.Done||dlg.Mobile) {
             RememberRedraw(page,now);
             if(dlg.Claimed){
@@ -609,6 +706,10 @@ internal class Flow {
         if(dlg.Type==Kind.Secret){
             if(!cfg.Words||blockSend||page.NoSend){StandDown(now,"当前模式不发送口令，请手动处理。",true,Miss.Disabled);return;}
             answer=dlg.Prompt.Length>0?dlg.Prompt:pending.Type==Kind.Secret?pending.Hint:"";
+            if(cfg.InlineWords&&(pending.Phrase==null||!InlinePhrase.Enabled(cfg)||
+               !pending.Phrase.Dedicated(page,pending,dlg))){
+                StandDown(now,"弹窗口令或会话无法核对，不发送。",true,Miss.Changed);return;
+            }
             if(cfg.Quiet&&dlg.TextBox!=null){StandDown(now,"静默模式不会填写口令，保留弹窗。",true,Miss.Disabled);return;}
             if(dlg.Secret!=null&&Rules.SafePhrase(answer)){
                 target=dlg.Secret;op=Operation.Word;
@@ -630,6 +731,9 @@ internal class Flow {
         }
         if(verifyOpen.Length>0&&(op!=Operation.Open||verifyOpen!=dlg.Signature)){
             StandDown(now,"待核对的领取弹窗已变更，停止操作。",true,Miss.Changed);return;
+        }
+        if(op==Operation.Word&&pending.Phrase!=null&&!cfg.PhraseAttempts.Add(pending.Phrase.Key)){
+            StandDown(now,"同一口令已处理，未重复请求。",true,Miss.Disabled);return;
         }
         if(!Run(op,page,target,dlg,answer)){
             if(beforeDispatch&&op==Operation.Open&&verifyOpen.Length==0){verifyOpen=dlg.Signature;return;}

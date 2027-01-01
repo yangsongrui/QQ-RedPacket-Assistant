@@ -35,8 +35,15 @@ function showChat(name,packet){
  selected=name;
  get('dialog').innerHTML=name?'<button class=chat-header__contact-name>'+name+'</button><div role=group class=chat-msg-area><div role=group class=message><div role=group class=wallet-message>'+ (packet?'<div role=group class=lucky-money__bg onclick=""packetCard()""><p>普通红包</p><p>测试卡片</p></div>':'') +'</div></div></div><div role=toolbar aria-label=""工具栏"" class=chat-func-bar></div><textarea class=""ProseMirror ExEditor-qq-msg-editor is-empty""></textarea><div role=group class=lucky-money id=pop></div>':'';
 }
-function packetCard(){trace+='C';get('pop').innerHTML='<button class=lucky-money-close-icon onclick=""dismissTest()"">×</button><div role=group><p>普通红包</p><button class=lucky-money__open-btn onclick=""openTest()"">开</button></div>';}
-let arrivalAt=0,openDelay=-1;
+function packetCard(){
+ trace+='C';cardDelay=performance.now()-arrivalAt;
+ if(directCredit){
+   get('pop').innerHTML='<button class=lucky-money-close-icon onclick=""dismissTest()"">×</button><div role=group><p>已存入手机QQ钱包余额</p></div>';
+   return;
+ }
+ get('pop').innerHTML='<button class=lucky-money-close-icon onclick=""dismissTest()"">×</button><div role=group><p>普通红包</p><button class=lucky-money__open-btn onclick=""openTest()"">开</button></div>';
+}
+let arrivalAt=0,openDelay=-1,cardDelay=-1,directCredit=false;
 function openTest(){
  if(scene==='headArrival')openDelay=performance.now()-arrivalAt;
  trace+='O';
@@ -48,7 +55,8 @@ function dismissTest(){trace+='X';done=true;showChat(selected,false);draw(true);
 function count(){return inside?9:scene==='virtual'?162:58;}
 function name(i){return inside?'子群'+i:'会话'+i;}
 function folder(i){return !inside&&i===24&&['folder','folderPacket','slowFolderPacket','noFolder','folderMotion','disabledAtFolder','delayedFolder','reloadingFolder','takeoverFolder','stallFolder','longStallFolder','lateMainFolder','replacedBackFolder','inputAfterStall'].includes(scene);}
-function packet(i){return !done&&((!inside&&i===3&&scene==='headArrival')||(!inside&&i===48&&['deep','lateList'].includes(scene))||(inside&&i===6&&['folderPacket','slowFolderPacket'].includes(scene)));}
+function packet(i){return !done&&((!inside&&i===3&&scene==='headArrival')||(!inside&&i===48&&['deep','lateList'].includes(scene))||
+ (!inside&&i===15&&scene==='bufferOnly')||(inside&&i===6&&['folderPacket','slowFolderPacket'].includes(scene)));}
 let pendingFolder=null,enterMs=0,leaveMs=0,unexpectedMove=false;
 function switchFolder(on){
  if(pendingFolder){trace+='!';return;}
@@ -101,11 +109,46 @@ function folderPage(on){
  showChat('',false);dom.style.height=(42*count())+'px';list.scrollTop=0;draw(true);
 }
 function initSweep(test){
- pendingFolder=null;enterMs=leaveMs=0;unexpectedMove=false;
+ pendingFolder=null;enterMs=leaveMs=0;unexpectedMove=false;directCredit=false;cardDelay=-1;
  scene=test;trace='';done=false;folderPage(test==='userFolder');
  if(!inside)showChat('会话1',false);
  draw(true);
  if(test==='unsafe')get('head').className='search-header';else get('head').className='';
+}
+// Isolated local DOM matching the separate card, tip, editor and send button.
+// This fixture never connects to QQ. S only appends to an in-memory trace.
+function phraseInit(test){
+ initSweep(test);
+ get('dialog').innerHTML='<button class=chat-header__contact-name>会话1</button>'+
+   '<div role=group class=chat-msg-area id=messages style=""height:245px""></div>'+
+   '<div role=toolbar class=chat-func-bar aria-label=""工具栏""></div>'+
+   '<div role=group class=""q-scroll-view msg-input""><div role=group id=editor class=""ProseMirror ExEditor-qq-msg-editor is-empty""><br class=ProseMirror-trailingBreak></div></div>'+
+   '<div role=group class=operation><div role=group class=send><button class=send-msg onclick=""phraseSend()"">发送</button></div></div>'+
+   '<div role=group class=lucky-money id=pop></div>';
+ if(test==='phraseDraft')phraseEdit('初始草稿');
+}
+function phraseEdit(value){
+ const edit=get('editor');edit.classList.remove('is-empty');edit.textContent=value;
+}
+function phraseCard(){
+ const kind=scene==='personal'?'给测试人的专属红包':'口令红包';
+ get('messages').innerHTML='<div role=group class=message><div role=group class=""message-container message-container--others wallet-message""><div class=""lucky-money__bg lucky-money__multiple-lines"" role=group onclick=""phraseTip()""><p>'+kind+'</p><p>万事如意</p></div></div></div>';
+}
+function phraseTip(){
+ trace+='C';
+ get('messages').insertAdjacentHTML('beforeend','<div role=group id=tip class=password-luckymoney-tip style=""position:absolute;top:177px;left:10px;width:182px;height:58px"" onclick=""phraseFill()""><span style=""display:block"">点击输入口令</span><span style=""display:block"">'+(scene==='phraseWrong'?'不同口令':'万事如意')+'</span></div>');
+ get('dialog').insertAdjacentHTML('beforeend','<div role=group id=mask aria-label=""背景"" class=password-luckymoney-tip-mask style=""pointer-events:none;position:absolute;inset:0""></div>');
+}
+function phraseFill(){
+ trace+='I';get('tip').remove();get('mask').remove();
+ phraseEdit(scene==='phraseMismatch'?'内容已变更':'万事如意');
+}
+function phraseSend(){
+ trace+='S';
+ if(get('editor').textContent!=='万事如意'){trace+='!';return;}
+ if(scene==='phraseNoResult')return;
+ get('editor').classList.add('is-empty');get('editor').innerHTML='<br class=ProseMirror-trailingBreak>';
+ get('pop').innerHTML='<button class=lucky-money-close-icon onclick=""dismissTest()"">×</button><div role=group><p>已存入手机QQ钱包余额</p></div>';
 }
 let timer;
 list.addEventListener('scroll',()=>{
@@ -122,7 +165,11 @@ list.addEventListener('scroll',()=>{
         internal int Gaps,MissingFrames,RestoredFrames,PagesAtHandoff;
         internal bool Empty,Takeover;
     }
-    async Task SweepFrame(ChatGuard guard,WindowFlows flow,RangeScan range,Stopwatch watch,bool frontMode,int i,ReloadProbe reload=null,long offset=0,bool timed=false,Func<bool> changed=null){
+    sealed class TopProbe {
+        internal TopWatch Top;
+        internal int Burst;
+    }
+    async Task SweepFrame(ChatGuard guard,WindowFlows flow,RangeScan range,Stopwatch watch,bool frontMode,int i,ReloadProbe reload=null,long offset=0,bool timed=false,Func<bool> changed=null,TopProbe top=null){
         if(!LocalHidden())throw new Exception("Mock is no longer hidden");
         var elapsed=Stopwatch.StartNew();
         int scanMs=0;
@@ -153,6 +200,11 @@ list.addEventListener('scroll',()=>{
                 var link=q.Elements.FirstOrDefault(n=>n.Has("list-back"));
                 Console.WriteLine("test: valid="+Win.CanUse(q)+" inside="+Folders.Inside(q)+" chat="+q.Chat+" role="+link.Role+" clickable="+link.Clickable+" live="+link.Live+" title="+Folders.Title(link)+" pick="+(Folders.Pick(q,FolderAction.Back,"")!=null)+" resolved="+(TrayAction.Resolve(q,link)!=null)+" rect="+link.R);
             }
+            if(top!=null){
+                top.Top.Frame(pages,flow,watch.ElapsedMilliseconds,frontMode);
+                if(verbose)Console.WriteLine("top frame "+i+" rows="+flow.T.Rows+" status="+flow.T.RangeState+" state="+flow.T.Status);
+                return;
+            }
             flow.Frame(pages,watch.ElapsedMilliseconds);
             // One unsafe frame must invalidate the visit, even if all later
             // empty frames again match the previously verified tray window.
@@ -162,47 +214,142 @@ list.addEventListener('scroll',()=>{
             }else range.Scan(pages,flow,watch.ElapsedMilliseconds+offset,reloadingTray,false,changed);
             if(verbose)Console.WriteLine("n="+i+" rows="+flow.T.Rows+" seen="+flow.T.Seen+" rounds="+flow.T.Rounds+" status="+flow.T.RangeState);
         });
-        await Task.Delay(timed?Observer.Delay(true,true,true,1,flow.Occupied||flow.FreshNeeded||range.Recheck,scanMs,elapsed.ElapsedMilliseconds):63);
+        bool busy=flow.Occupied||flow.FreshNeeded||range.Recheck;
+        int delay=timed?Observer.Delay(true,true,true,1,busy,scanMs,elapsed.ElapsedMilliseconds):63;
+        if(top!=null&&timed)delay=Observer.TopDelay(delay,flow.T.Windows>0,busy,flow.FastFollow,false,
+            scanMs,elapsed.ElapsedMilliseconds,ref top.Burst);
+        await Task.Delay(delay);
     }
 
     // Insert an actual synthetic preview AFTER the snapshot. Signal just
     // before navigation or while binding the scroll target. The stale tree
     // cannot authorize a packet click, and the new row must not scroll away.
     async Task<bool> ArrivalCase(string name){
-        bool enabled=name!="arrivalOff",late=name=="arrivalDuringMove";
-        var samples=new List<int>();bool ok=true;
+        bool topMode=name.EndsWith("Top"),direct=name.StartsWith("direct");
+        bool enabled=name=="arrivalOn"||name=="arrivalDuringMove",late=name=="arrivalDuringMove";
+        var samples=new List<int>();var cards=new List<int>();bool ok=true;
         for(int sample=0;sample<5&&ok;sample++){
             await Js("initSweep('arrivalIdle');openDelay=-1");await Task.Delay(110);
             var watch=Stopwatch.StartNew();
-            var cfg=new Options{Priority=true,Quiet=true,Protect=true,Follow=true,Sweep=enabled,
+            var cfg=new Options{Priority=true,Quiet=true,Protect=true,Follow=true,Sweep=enabled,TopOnly=topMode,
                 ElapsedMs=()=>watch.ElapsedMilliseconds,Stopped=()=>!LocalHidden()};
             var guard=new ChatGuard{Priority=true,MockFront=()=>new IntPtr(-10)};
             var logs=new List<string>();
             var flow=new WindowFlows(cfg,new DesktopActions(cfg),logs.Add);
             var range=new RangeScan(cfg,logs.Add);
+            var top=topMode?new TopProbe{Top=new TopWatch(cfg,logs.Add)}:null;
             var old=await Task.Run(()=>{
                 var p=Scanner.ReadOne(browser,true);
                 if(p==null||!p.Tray||p.Pid!=pid||!LocalHidden())throw new Exception("Missing synthetic tray window");
                 return guard.Select(new List<Surface>{p},guard.MockFront(),false,IntPtr.Zero,0).Where(Win.CanRead).ToList();
             });
             if(old.Count!=1||Rules.Previews(old[0]).Any())throw new Exception("Bad initial arrival snapshot");
-            flow.Frame(old,watch.ElapsedMilliseconds);
-            await Js("scene='headArrival';arrivalAt=performance.now();draw(true)");
+            if(topMode)await Task.Run(()=>top.Top.Frame(old,flow,watch.ElapsedMilliseconds));
+            else flow.Frame(old,watch.ElapsedMilliseconds);
+            await Js("scene='headArrival';directCredit="+(direct?"true":"false")+";arrivalAt=performance.now();draw(true)");
             int probes=0;
-            await Task.Run(()=>range.Scan(old,flow,watch.ElapsedMilliseconds,changed:()=>++probes>=(late?4:1)));
+            if(!topMode)await Task.Run(()=>range.Scan(old,flow,watch.ElapsedMilliseconds,changed:()=>++probes>=(late?4:1)));
             ok&=range.Recheck==enabled&&flow.T.Pages==0&&await Js("trace===''&&list.scrollTop===0")=="true";
             await Task.Delay(20);
-            for(int i=0;i<20&&ok&&flow.T.Confirmed==0;i++)await SweepFrame(guard,flow,range,watch,false,i,timed:true);
-            int ms=Int32.Parse(await Js("Math.round(openDelay)"));
-            ok&=ms>=0&&flow.T.Pages==0&&flow.T.Attempts==1&&flow.T.Visited==1&&flow.T.Confirmed==1&&
-                !guard.Interrupted&&LocalHidden()&&logs.Count(x=>x.Contains("预览→切群")&&x.Contains("→ 拆领 ")&&x.Contains("→ 到账 "))==1&&
-                await Js("trace==='RCOX'&&list.scrollTop===0&&get('area').scrollTop===0")=="true";
+            for(int i=0;i<20&&ok&&flow.T.Confirmed==0;i++)await SweepFrame(guard,flow,range,watch,false,i,timed:true,top:top);
+            int ms=Int32.Parse(await Js(direct?"Math.round(cardDelay)":"Math.round(openDelay)"));
+            cards.Add(Int32.Parse(await Js("Math.round(cardDelay)")));
+            // The renderer can deliver the already-requested Close after
+            // the receipt has been counted. Observe only, issue no retries.
+            for(int settle=0;settle<6&&await Js("trace.endsWith('X')")!="true";settle++)await Task.Delay(20);
+            ok&=ms>=0&&flow.T.Pages==0&&flow.T.TopReturns==0&&flow.T.Attempts==1&&flow.T.Visited==1&&flow.T.Confirmed==1&&
+                flow.T.LastTiming.Contains(direct?"预览到开卡":"预览到拆领")&&
+                !guard.Interrupted&&LocalHidden()&&logs.Count(x=>x.Contains("预览→切群")&&x.Contains("→ 拆领 ")!=direct&&x.Contains("→ 到账 "))==1&&
+                await Js("trace==='"+(direct?"RCX":"RCOX")+"'&&list.scrollTop===0&&get('area').scrollTop===0")=="true";
+            if(!ok)Console.WriteLine("unexpected dom="+await Js("[trace,list.scrollTop,get('area').scrollTop]")+" state="+flow.T.RangeState+
+                " pages="+flow.T.Pages+" timing="+flow.T.LastTiming+" visits="+flow.T.Visited+" interrupt="+guard.Interrupted+
+                " hidden="+LocalHidden()+" log="+String.Join(" / ",logs));
             samples.Add(ms);flow.End();
         }
-        samples.Sort();
-        Console.WriteLine("{0} sweep-{1} synthetic arrival to Open ms=[{2}] (includes fixed first 20ms wait)",
-            ok?"PASS":"FAIL",name,String.Join(",",samples));
+        samples.Sort();cards.Sort();
+        Console.WriteLine("{0} sweep-{1} synthetic arrival to {2} ms=[{3}] Card ms=[{4}] (includes fixed first 20ms wait)",
+            ok?"PASS":"FAIL",name,direct?"Card only":"Open",String.Join(",",samples),String.Join(",",cards));
         return ok;
+    }
+
+    async Task<bool> TopCase(string name){
+        string script=name=="skipFolder"?"initSweep('userFolder');scene='folderPacket';draw(true)":
+            name=="returnTop"?"initSweep('deep');list.scrollTop=42*43;draw(true)":"initSweep('bufferOnly')";
+        await Js(script);await Task.Delay(150);
+        // WebView can quantize a CSS offset on fractional DPI. Compare the
+        // actual position before and after the foreground frames exactly.
+        string baseline=await Js("list.scrollTop");
+        var watch=Stopwatch.StartNew();
+        var cfg=new Options{Priority=true,Quiet=true,Protect=true,Follow=true,TopOnly=true,
+            ElapsedMs=()=>watch.ElapsedMilliseconds,Stopped=()=>!LocalHidden()};
+        var guard=new ChatGuard{Priority=true,MockFront=()=>new IntPtr(-10)};
+        var flow=new WindowFlows(cfg,new DesktopActions(cfg),delegate{});
+        var range=new RangeScan(cfg,delegate{});
+        var top=new TopProbe{Top=new TopWatch(cfg,delegate{})};
+        int frame=0;
+        Func<bool,Task> tick=front=>SweepFrame(guard,flow,range,watch,front,frame++,top:top);
+        var raw=await Task.Run(()=>Scanner.ReadOne(browser,true));
+        bool ok=raw!=null&&raw.Pid==pid&&raw.Tray&&Rules.Previews(raw).Count()==1;
+        if(!ok)Console.WriteLine("unexpected top case setup "+name+" previews="+(raw==null?-1:Rules.Previews(raw).Count()));
+        for(int i=0;i<4;i++)await tick(name=="returnTop");
+        ok&=flow.T.TopOnly&&!flow.T.Wide&&flow.T.TopReturns==0&&flow.T.Pages==0&&
+            flow.T.Visited==0&&flow.T.Attempts==0&&await Js("trace===''")=="true";
+        if(name=="returnTop"){
+            if(!ok||flow.T.Rows!=0||baseline!=await Js("list.scrollTop"))
+                Console.WriteLine("unexpected foreground: "+await Js("[trace,list.scrollTop]")+" rows="+flow.T.Rows+" status="+flow.T.RangeState+" corrections="+flow.T.TopReturns);
+            ok&=flow.T.Rows==0&&baseline!="0"&&baseline==await Js("list.scrollTop");
+            for(int i=0;i<12&&!flow.T.AtTop;i++)await tick(false);
+            for(int i=0;i<3;i++)await tick(false);
+            ok&=flow.T.AtTop&&flow.T.Rows>0&&flow.T.TopReturns==1&&await Js("list.scrollTop===0&&trace===''")=="true";
+            if(!ok)Console.WriteLine("unexpected background: "+await Js("[trace,list.scrollTop]")+" rows="+flow.T.Rows+" status="+flow.T.RangeState);
+        }else if(name=="skipFolder"){
+            ok&=flow.T.Rows==0&&flow.T.Windows==0&&flow.T.FolderReturnKey!=null&&await Js("inside&&trace===''")=="true";
+            if(ok){
+                cfg.FolderReturnRequest=flow.T.FolderReturnKey;
+                for(int i=0;i<6;i++)await tick(false);
+                ok&=flow.T.AtTop&&flow.T.FolderReturnKey==null&&await Js("!inside&&trace==='B'")=="true";
+            }
+        }else ok&=flow.T.AtTop&&flow.T.Rows>=10&&flow.T.Rows<15&&flow.T.Buffered==0&&flow.T.Muted>0;
+        ok&=flow.T.Visited==0&&flow.T.Attempts==0&&flow.T.Pages==0&&flow.T.SeenFolders==0&&
+            !guard.Interrupted&&LocalHidden()&&await Js("get('area').scrollTop===0")=="true";
+        Console.WriteLine("{0} top-{1} rows={2} corrections={3} visited={4} trace={5} state={6}",
+            ok?"PASS":"FAIL",name,flow.T.Rows,flow.T.TopReturns,flow.T.Visited,await Js("trace"),flow.T.RangeState);
+        flow.End();return ok;
+    }
+
+    async Task<bool> PhraseCase(string name){
+        await Js("phraseInit('"+name+"')");await Task.Delay(120);
+        var watch=Stopwatch.StartNew();
+        var cfg=new Options{Priority=true,Quiet=true,Protect=true,Follow=true,TopOnly=true,Words=true,InlineWords=name!="phraseOff",
+            ElapsedMs=()=>watch.ElapsedMilliseconds,Stopped=()=>!LocalHidden()};
+        var guard=new ChatGuard{Priority=true,MockFront=()=>new IntPtr(-10)};
+        var logs=new List<string>();
+        var flow=new WindowFlows(cfg,new DesktopActions(cfg),logs.Add);
+        var range=new RangeScan(cfg,logs.Add);
+        var top=new TopProbe{Top=new TopWatch(cfg,logs.Add)};
+        await SweepFrame(guard,flow,range,watch,false,0,top:top);
+        await Js("phraseCard()");await Task.Delay(70);
+        string trace="";
+        for(int i=1;i<=9;i++){
+            bool front=name=="phraseTakeover"&&trace=="CI";
+            if(name=="phraseToggle"&&trace=="CI")cfg.InlineWords=false;
+            await SweepFrame(guard,flow,range,watch,front,i,top:top);
+            trace=(await Js("trace")).Trim('"');
+            if(verbose&&i<4)Dump((await Task.Run(()=>Scanner.ReadOne(browser,true))));
+        }
+        string expected=name=="phraseOk"?"CISX":name=="phraseNoResult"?"CIS":
+            name=="phraseOff"||name=="phraseWrong"?"C":
+            name=="phraseDraft"||name=="personal"?"":"CI";
+        bool ok=expected==trace&&flow.T.Confirmed==(name=="phraseOk"?1:0)&&
+            flow.T.Attempts==(expected==""?0:1)&&!guard.Interrupted&&LocalHidden()&&flow.T.TopReturns==0&&
+            !logs.Any(l=>l.Contains("万事如意")||l.Contains("初始草稿")||l.Contains("测试人"));
+        if(name=="phraseDraft")ok&=await Js("get('editor').textContent==='初始草稿'")=="true";
+        if(name=="phraseMismatch")ok&=await Js("get('editor').textContent==='内容已变更'")=="true";
+        if(name=="personal")ok&=flow.T.SkipPersonal==1;
+        Console.WriteLine("{0} top-{1} trace={2} expected={3} attempts={4} confirmed={5} {6}",
+            ok?"PASS":"FAIL",name,trace==""?"-":trace,expected==""?"-":expected,flow.T.Attempts,flow.T.Confirmed,
+            ok?"":String.Join(" / ",logs));
+        flow.End();return ok;
     }
 
     // Mirror a dashboard click by copying the displayed capability. No direct
