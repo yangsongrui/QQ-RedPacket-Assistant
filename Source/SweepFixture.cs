@@ -250,6 +250,17 @@ list.addEventListener('scroll',()=>{
             int probes=0;
             if(!topMode)await Task.Run(()=>range.Scan(old,flow,watch.ElapsedMilliseconds,changed:()=>++probes>=(late?4:1)));
             ok&=range.Recheck==enabled&&flow.T.Pages==0&&await Js("trace===''&&list.scrollTop===0")=="true";
+            if(late&&sample==0){
+                // A provider may acknowledge a change before it exposes
+                // new rows. Model four additional identical cached results.
+                long repeat=watch.ElapsedMilliseconds;
+                for(int pass=1;pass<=4;pass++){
+                    flow.Frame(old,repeat);
+                    range.Scan(old,flow,repeat,changed:()=>false);
+                    if(!range.Recheck||flow.T.Pages!=0||flow.T.Attempts!=0)
+                        throw new Exception("A delayed preview was scrolled away on stale pass "+pass);
+                }
+            }
             await Task.Delay(20);
             for(int i=0;i<20&&ok&&flow.T.Confirmed==0;i++)await SweepFrame(guard,flow,range,watch,false,i,timed:true,top:top);
             int ms=Int32.Parse(await Js(direct?"Math.round(cardDelay)":"Math.round(openDelay)"));

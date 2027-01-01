@@ -78,7 +78,7 @@
 
 ```powershell
 .\build.cmd                   # 生成 Source\QQNative.exe
-.\RunSimulation.ps1 -Pure     # 无界面、无 QQ 的 638 项测试
+.\RunSimulation.ps1 -Pure     # 无界面、无 QQ 的 643 项测试
 ```
 
 也可直接运行 `.\Source\Build.ps1`。脚本兼容 Windows PowerShell 5.1 和 PowerShell 7。若脚本受策略限制，请遵守所在设备的管理策略。`build.cmd` 只在构建子进程使用 RemoteSigned，不修改系统策略。
@@ -86,7 +86,7 @@
 | 开发入口 | 用途 |
 | --- | --- |
 | `.\Get-WebViewSDK.ps1` | 仅完整模拟需要。从 NuGet 获取固定版本 SDK 并核对包和文件的 SHA-256。 |
-| `.\RunSimulation.ps1` | 在 x64 Windows 交互式会话运行 751 项合成测试，需要 WebView2 Runtime 和上一步 SDK。 |
+| `.\RunSimulation.ps1` | 在 x64 Windows 交互式会话运行 756 项合成测试，需要 WebView2 Runtime 和上一步 SDK。 |
 | `.\Source\GuardWebFixture.ps1 -SpeedOnly` | 在隐藏的测试窗口里交替比较关闭巡检和只守顶部，记录 120 个模拟样本。 |
 | `.\MeasureSimulation.ps1` | 使用相同合成数据测量连续红包帧数、翻页次数与预览解析耗时。 |
 | `.\Package.ps1` | 重新构建，通过基础测试后只把 EXE、说明和许可证打入 `dist`，同时生成校验文件。 |

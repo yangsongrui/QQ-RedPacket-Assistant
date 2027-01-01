@@ -95,6 +95,27 @@ internal static class PatrolTests {
         Check(io.Trace=="Card Session"&&flow.T.Attempts==1&&flow.T.Confirmed==0,
             "Waiting for a late receipt never counts another attempt");
     }
-    internal static int Run(){count=0;Coverage();Arbitration();return count;}
+    static void DelayedList(){
+        var cfg=FlowTests.Settings();cfg.Sweep=true;
+        var io=new FlowTests.Recorder();var flow=new WindowFlows(cfg,io,delegate{});
+        var range=new RangeScan(cfg,delegate{});
+        Action<long,bool,string> scan=(at,signal,text)=>{
+            var pages=new List<Surface>{FlowTests.Page(previews:new[]{"other|"+text})};
+            flow.Frame(pages,at);range.Scan(pages,flow,at,changed:()=>signal);
+        };
+        scan(0,true,"old");scan(35,false,"old");scan(80,false,"old");scan(145,false,"old");
+        Check(range.Recheck&&flow.T.Pages==0&&io.Trace=="","Identical stale rows after one hint are checked in place");
+        scan(150,false,"updated");
+        Check(!range.Recheck&&io.Trace=="","A new preview without a packet releases the hold immediately");
+        scan(200,true,"old");scan(420,false,"old");
+        Check(!range.Recheck&&io.Trace=="","The stale list budget expires after 220 ms even on a slow client");
+        scan(500,true,"old");
+        for(int i=1;i<=9;i++)scan(500+i,false,"old");
+        Check(!range.Recheck&&flow.T.Pages==0,"Repeated scans at the same location have a hard frame limit");
+        scan(600,true,"old");scan(628,false,"old");scan(650,false,"[QQ红包]");
+        Check(!range.Recheck&&io.Trace=="Session"&&flow.T.Visited==1&&!io.Invalid,
+            "A real packet interrupts the stale list check on its first readable frame");
+    }
+    internal static int Run(){count=0;Coverage();Arbitration();DelayedList();return count;}
 }
 }

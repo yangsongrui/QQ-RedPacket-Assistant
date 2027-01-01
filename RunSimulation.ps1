@@ -8,7 +8,7 @@ $results=Join-Path $PSScriptRoot 'Results'
 $groups=@(
     @{Id='policy'; Script='ProtectionTests.ps1'; Pass='^PASS '; Count=203; Params=@{}},
     @{Id='rules'; Script='Build.ps1'; Pass='^OK '; Count=137; Params=@{Tests=$true}},
-    @{Id='upgrade'; Script='UpgradeTests.ps1'; Pass='^PASS '; Count=298; Params=@{}}
+    @{Id='upgrade'; Script='UpgradeTests.ps1'; Pass='^PASS '; Count=303; Params=@{}}
 )
 if (-not $Pure) {
     $groups+=@(

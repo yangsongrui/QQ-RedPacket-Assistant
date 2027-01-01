@@ -317,6 +317,13 @@ function visit(){
             passed=true;Console.WriteLine("PASS two hidden web windows, independent cards, chat UI tree and text selection.");
 #else
             passed=true;int ok=0;
+            if(Environment.GetCommandLineArgs().Contains("-arrivals")){
+                passed=await SweepCase("virtual");
+                for(int round=0;passed&&round<6;round++){
+                    passed=await ArrivalCase("arrivalOn")&&await ArrivalCase("arrivalDuringMove");
+                }
+                return;
+            }
             if(Environment.GetCommandLineArgs().Contains("-speed")){
                 // Compare the two modes in the same WebView. Reverse the
                 // order each round, retaining even the slowest responses.

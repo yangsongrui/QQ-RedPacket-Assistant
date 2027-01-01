@@ -879,7 +879,8 @@ internal sealed class RangeScan {
     readonly PagePlan outer=new PagePlan();
     readonly FolderVisit folder;
     readonly FolderReturn manual=new FolderReturn();
-    long pause,warning=-20000,lastList;
+    long pause,warning=-20000,lastList,noticeAt;
+    int noticeStamp,staleBudget;
     bool lastAuto,ourScroll;
     string completedMode="";
     long reportAt;
@@ -894,7 +895,7 @@ internal sealed class RangeScan {
            !p.Permit.YieldInput&&!p.Permit.Detached&&(options.SweepVisible||!p.Permit.InQQ);
     }
     internal void Clear(){
-        bar.Clear();outer.Reset();folder.Cancel();counts.Restart();head.Clear();ourScroll=false;manual.Clear();Recheck=false;
+        bar.Clear();outer.Reset();folder.Cancel();counts.Restart();head.Clear();ourScroll=false;manual.Clear();Recheck=false;staleBudget=0;
     }
     internal void CancelReturn(Totals t){
         folder.DropProof(lastList);
@@ -913,16 +914,22 @@ internal sealed class RangeScan {
         log(sent?"已按你的指令请求返回主列表，不重复点击。":"当前页面无法核对，未重复请求返回。");
         pause=now+(sent?300:750);
     }
+    // Only a scheduling hint. Never reuse the old snapshot or store the
+    // message text. A changed preview in an otherwise identical list counts.
+    static int ListStamp(Surface p){
+        unchecked{
+            int stamp=17;
+            foreach(var row in p.Rows){
+                stamp=stamp*31+Node.Tag(row.Runtime??"");
+                foreach(var n in row.All())if(n.Role=="Text")stamp=stamp*31+Node.Tag(n.Text);
+            }
+            return stamp;
+        }
+    }
     internal bool Recheck {get;private set;}
     internal void Scan(List<Surface> pages,WindowFlows flows,long now,IntPtr reloadingTray=default(IntPtr),
                        bool unsafeGap=false,Func<bool> changed=null){
-        // Give a change that arrived DURING a scan one fresh look before
-        // scrolling. A noisy renderer can never defer two passes in a row.
         bool secondLook=Recheck;Recheck=false;
-        Func<bool> refresh=()=>{
-            if(!secondLook&&changed!=null&&changed())Recheck=true;
-            return Recheck;
-        };
         var t=flows.T;t.Wide=cfg.Priority;
         var request=manual.Begin(cfg,t,now);
         if(!t.Wide)return;
@@ -977,6 +984,20 @@ internal sealed class RangeScan {
             t.RangeState="QQ 在前台，暂停翻页";
             return;
         }
+        // A single notification can precede several stale accessibility
+        // snapshots. Keep checking in place for a bounded interval, without
+        // postponing a packet action (the flow has already run this frame).
+        // Continuous hints still cannot postpone two consecutive passes.
+        if(secondLook&&staleBudget>0&&now>=noticeAt&&now-noticeAt<220&&
+           (changed==null||!changed())&&ListStamp(p)==noticeStamp){
+            staleBudget--;Recheck=true;t.RangeState="等待会话更新，原位复查红包";return;
+        }
+        Func<bool> refresh=()=>{
+            if(!secondLook&&!Recheck&&changed!=null&&changed()){
+                noticeAt=now;noticeStamp=ListStamp(p);staleBudget=8;Recheck=true;
+            }
+            return Recheck;
+        };
         if(refresh()){t.RangeState="会话有更新，优先复查红包";return;}
         var list=ListScroll.Pane(p);
         if(list==null||!ListScroll.ActiveList(p,list)){t.RangeState="等待可用会话栏";return;}

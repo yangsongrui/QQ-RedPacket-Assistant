@@ -1,6 +1,6 @@
 param(
     [string]$SdkRoot,
-    [switch]$Diagnostics,[switch]$ShapeOnly,[switch]$RangeOnly,[switch]$SpeedOnly
+    [switch]$Diagnostics,[switch]$ShapeOnly,[switch]$RangeOnly,[switch]$SpeedOnly,[switch]$ArrivalsOnly
 )
 $ErrorActionPreference='Stop'
 if ([string]::IsNullOrWhiteSpace($SdkRoot)) { $SdkRoot=Join-Path $PSScriptRoot '..\WebViewSDK' }
@@ -13,4 +13,5 @@ $testArgs=@()
 if ($Diagnostics) { $testArgs+='-v' }
 if ($RangeOnly) { $testArgs+='-range' }
 if ($SpeedOnly) { $testArgs+='-speed' }
+if ($ArrivalsOnly) { $testArgs+='-arrivals' }
 Invoke-AssistantTest -File 'GuardWebMock\GuardWebFixture.exe' -TestArguments $testArgs
