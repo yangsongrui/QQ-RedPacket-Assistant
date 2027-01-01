@@ -327,13 +327,19 @@ function visit(){
                 passed&=current;if(current)ok++;
                 if(!current&&verbose)break;
             }
-            foreach(var name in new[]{"virtual","deep","folder","folderPacket","noFolder","passive","visible","userFolder","pause","unsafe","lateList","folderMotion","slowFolderPacket","disabledAtFolder","delayedFolder","reloadingFolder","takeoverFolder"}){
+            foreach(var name in new[]{"virtual","deep","folder","folderPacket","noFolder","passive","visible","userFolder","pause","unsafe","lateList","folderMotion","slowFolderPacket","disabledAtFolder","delayedFolder","reloadingFolder","takeoverFolder",
+                "stallFolder","longStallFolder","lateMainFolder","replacedBackFolder","inputAfterStall","eventStorm"}){
                 bool current=await SweepCase(name);
                 passed&=current;if(current)ok++;
                 if(!current&&verbose)break;
             }
             foreach(var name in new[]{"returnOnce","returnChanged","returnDisabled"}){
                 bool current=await FolderReturnCase(name);
+                passed&=current;if(current)ok++;
+                if(!current&&verbose)break;
+            }
+            foreach(var name in new[]{"arrivalOff","arrivalOn","arrivalDuringMove"}){
+                bool current=await ArrivalCase(name);
                 passed&=current;if(current)ok++;
                 if(!current&&verbose)break;
             }

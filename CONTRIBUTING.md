@@ -30,7 +30,7 @@
 | 执行前的二次校验、后台操作、焦点保护 | `Actions.cs`、`TrayAction.cs`、`ChatGuard.cs` |
 | 调度、会话巡检和统计 | `Observe.cs`、`Wake.cs`、`Sweep.cs`、`Runner.cs` |
 | 界面和本机设置 | `Form.cs`、`Settings.cs` |
-| 离线规则与性能测试 | `*Tests.cs`、`Timing.cs` |
+| 离线规则与性能测试 | `*Tests.cs`、`Timing.cs`、`PatrolModel.cs` |
 | 合成窗口测试 | `*Fixture.cs`、`IsolatedRun.cs` |
 
 ## 提交前检查

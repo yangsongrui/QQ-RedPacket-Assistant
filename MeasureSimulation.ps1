@@ -18,6 +18,11 @@ $flags=@('/nologo','/optimize+','/codepage:65001','/utf8output','/main:QQNative.
     '/target:exe','/platform:anycpu','/define:TIMING','/nowarn:0649','/r:System.Windows.Forms.dll',
     '/r:System.Drawing.dll','/r:System.Core.dll','/r:Accessibility.dll')
 foreach ($name in 'WindowsBase','UIAutomationClient','UIAutomationTypes') { $flags+="/r:$framework\WPF\$name.dll" }
+if(Test-Path -LiteralPath (Join-Path $core 'HotTests.cs')){
+    $files+=Join-Path $PSScriptRoot 'Source\PatrolModel.cs'
+    $flags+='/define:WITH_PATROL'
+    if(-not (Test-Path -LiteralPath (Join-Path $core 'PatrolModel.cs'))){ $flags+='/define:OLD_PATROL' }
+}
 & (Join-Path $framework 'csc.exe') @flags "/out:$out" @files
 if ($LASTEXITCODE -ne 0) { throw 'Benchmark compilation failed.' }
 & $out

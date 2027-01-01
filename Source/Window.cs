@@ -111,12 +111,16 @@ internal class Win {
     [StructLayout(LayoutKind.Sequential)] internal struct RectEdges{internal int L,T,R,B;}
     [StructLayout(LayoutKind.Sequential)] struct LastInput { internal uint cbSize,tick; }
     [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LastInput value);
+    internal static uint? InputStamp(){
+        var x=new LastInput{cbSize=8};
+        return GetLastInputInfo(ref x)?(uint?)x.tick:null;
+    }
     internal static bool RecentInput {
-        get {var x=new LastInput{cbSize=8};return GetLastInputInfo(ref x)&&unchecked((uint)Environment.TickCount-x.tick)<1800;}
+        get {var tick=InputStamp();return tick.HasValue&&unchecked((uint)Environment.TickCount-tick.Value)<1800;}
     }
     internal static bool InputWithin(uint ms) {
-        var x=new LastInput{cbSize=8};
-        return !GetLastInputInfo(ref x)||unchecked((uint)Environment.TickCount-x.tick)<ms;
+        var tick=InputStamp();
+        return !tick.HasValue||unchecked((uint)Environment.TickCount-tick.Value)<ms;
     }
     [DllImport("user32.dll")] static extern bool EnumWindows(Callback callback,IntPtr data);
     [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr h,uint a,out int val,int size);
@@ -278,6 +282,33 @@ internal class Scanner {
     }
     [ThreadStatic] static CacheRequest snapshotRequest;
     [ThreadStatic] static CacheRequest liveRequest;
+    [ThreadStatic] static CacheRequest controlRequest;
+    // Batch the live properties into one provider call per validation. Only
+    // the request shape survives this call, never the values or a permission.
+    internal static UI Inspect(UI element){
+        if(controlRequest==null){
+            var r=new CacheRequest{TreeScope=Scope.Element,AutomationElementMode=AutomationElementMode.None};
+            foreach(var prop in new[]{UI.IsEnabledProperty,UI.IsOffscreenProperty,UI.IsPasswordProperty,
+                    UI.NameProperty,UI.RuntimeIdProperty,UI.ControlTypeProperty,UI.ClassNameProperty,UI.BoundingRectangleProperty})
+                r.Add(prop);
+            controlRequest=r;
+        }
+        return element.GetUpdatedCache(controlRequest);
+    }
+    internal static string RuntimeOf(UI element){
+        var ids=element.GetCachedPropertyValue(UI.RuntimeIdProperty) as int[];
+        return ids==null?"":String.Join(".",ids);
+    }
+    internal static bool CurrentNode(Surface p,Node n,bool final){
+        if(n==null||n.El==null||n.R.IsEmpty)return false;
+        var check=Inspect(n.El);
+        var c=check.Cached;
+        if(!c.IsEnabled||c.IsPassword||c.IsOffscreen!=p.BufferedRow(n)||c.ClassName!=n.Css||
+            c.ControlType.ProgrammaticName!="ControlType."+n.Role)return false;
+        if(n.Role!="Edit"&&(c.Name??"").Trim()!=n.Text)return false;
+        if(final&&(n.Runtime.Length==0||Win.Bounds(c.BoundingRectangle)!=n.R))return false;
+        return n.Runtime.Length==0||RuntimeOf(check)==n.Runtime;
+    }
     static CacheRequest Cache(bool snapshot) {
         var saved=snapshot?snapshotRequest:liveRequest;
         if(saved!=null)return saved;
@@ -310,8 +341,7 @@ internal class Scanner {
             Live=!offscreen&&allowed,Offscreen=offscreen&&allowed,
             CanSet=(bool)a.GetCachedPropertyValue(UI.IsValuePatternAvailableProperty)
         };
-        var ids=a.GetCachedPropertyValue(UI.RuntimeIdProperty) as int[];
-        n.Runtime=ids==null?"":String.Join(".",ids);
+        n.Runtime=RuntimeOf(a);
         var children=!password&&depth<64?a.CachedChildren:null;
         if(children!=null)foreach(UI ch in children)n.Add(Make(ch,depth+1,snapshot));
         return n;

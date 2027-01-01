@@ -86,16 +86,77 @@ internal static class UpgradeTests {
             if(Directory.Exists(folder)&&!Directory.EnumerateFileSystemEntries(folder).Any())Directory.Delete(folder);
         }
     }
-    static Surface Folded(){
+    static Surface Folded(bool main=false){
         var root=new Node("container-sidebar","","Group",false);
-        var back=root.Add(new Node("list-back","","Group",true){Runtime="b.41",R=new Rectangle(5,5,42,30)});
-        back.Add(new Node("","返回","Text",false));
-        root.Add(new Node("","群助手","Text",false));
+        if(!main){
+            var back=root.Add(new Node("list-back","","Group",true){Runtime="b.41",R=new Rectangle(5,5,42,30)});
+            back.Add(new Node("","返回","Text",false));
+            root.Add(new Node("","群助手","Text",false));
+        }
         var pane=root.Add(new Node("recent-contact-list q-scroll-view","","Pane",false){Runtime="p.30",R=new Rectangle(0,40,160,90)});
         var row=pane.Add(new Node("recent-contact-item","","Group",true){Runtime="r.20",R=pane.R});
-        row.Add(new Node("","Synthetic conversation","Text",false));
+        if(main){
+            var content=row.Add(new Node("item__content","","Group",false));
+            content.Add(new Node("","","Image",false));
+            foreach(string text in new[]{"群助手","10:45","3个群聊有新消息"})content.Add(new Node("",text,"Text",false));
+        }else row.Add(new Node("","Synthetic conversation","Text",false));
         return new Surface(root){Tray=true,H=(IntPtr)22,Pid=7,Snapshot=true,
             Permit=new ChatPermit{MainPriority=true,Front=(IntPtr)66,Target=(IntPtr)22,ProcessId=7}};
+    }
+    static void LateArrival(){
+        var cfg=new Options{Sweep=true,Folders=true,Priority=true,Quiet=true,Protect=true};
+        uint? tick=12;
+        var main=Folded(true);var child=Folded();
+        Func<FolderArrival> start=()=>new FolderArrival(cfg,main,0,()=>tick);
+        var wait=FolderArrival.Status.Wait;var reject=FolderArrival.Status.Reject;var ready=FolderArrival.Status.Verified;
+        var a=start();
+        Check(a.Probe(main,6500)==wait&&a.Loading(14999)&&a.Probe(main,14999)==wait,
+            "A verified unchanged main pane may finish one delayed tray transition");
+        Check(!a.Loading(15000)&&a.Probe(main,15000)==reject,"The old tray pane has a strict 15 second limit");
+        a=start();
+        Check(a.Probe(child,25000)==wait&&!a.Loading(25001),"A first late sublist observation cannot authorize navigation");
+        Check(a.Probe(Folded(),25049)==wait&&a.Probe(Folded(),25050)==ready,
+            "Two independent matching frames at least 50 ms apart can resume one visit");
+        a=start();a.Probe(child,25000);
+        Check(a.Probe(child,26200)==ready,"A second observation at the maximum permitted interval is valid");
+        a=start();a.Probe(child,25000);
+        Check(a.Probe(child,26201)==reject,"A second reader stall revokes the candidate");
+        a=start();a.Probe(child,25000);
+        Check(a.Probe(child,24999)==reject,"A backwards observation cannot stabilize a candidate");
+        a=start();a.Probe(child,59949);
+        Check(a.Probe(child,60000)==reject&&start().Probe(child,60000)==reject,"Late recovery must finish within one minute");
+        a=start();a.Probe(child,25000);
+        Check(a.Probe(main,25060)==reject,"An intervening page breaks continuity");
+        var p=Folded();Folders.Back(p).Runtime="replacement";
+        a=start();a.Probe(child,25000);
+        Check(a.Probe(p,25060)==reject,"Late recovery rejects a replaced Back control");
+        p=Folded();ListScroll.Pane(p).Runtime="replacement";
+        a=start();a.Probe(child,25000);
+        Check(a.Probe(p,25060)==reject,"Late recovery rejects a rebuilt sublist");
+        p=Folded(true);ListScroll.Pane(p).Runtime="replacement";
+        Check(start().Probe(p,7000)==reject,"A replacement main pane cannot extend a pending visit");
+        p=Folded();p.Permit.Target=p.H=(IntPtr)55;
+        Check(start().Probe(p,7000)==reject,"Another tray window cannot inherit a delayed visit");
+        p=Folded();p.Permit.ProcessId=p.Pid=88;
+        Check(start().Probe(p,7000)==reject,"A recycled HWND cannot transfer the visit to another process");
+        p=Folded();p.Permit.Front=(IntPtr)23;
+        Check(start().Probe(p,7000)==reject,"A different foreground breaks late ownership");
+        p=Folded();p.Permit.InQQ=true;
+        Check(start().Probe(p,7000)==reject,"Foreground QQ blocks late automatic return");
+        main.Tray=false;a=start();main.Tray=true;
+        Check(a.Probe(child,7000)==reject,"A visible entry has no extended timeout");
+        a=start();tick++;
+        Check(a.Probe(child,7000)==reject,"Input since the initial Enter revokes late recovery");
+        a=start();a.Probe(child,7000);tick++;
+        Check(a.Probe(child,7080)==reject,"Input between two late observations also revokes recovery");
+        a=start();tick=null;
+        Check(a.Probe(child,7000)==reject&&start().Probe(child,7000)==reject,"Unknown input state fails closed");
+        tick=8;a=start();cfg.FolderEpoch++;
+        Check(a.Probe(child,7000)==reject,"Disabling and re-enabling a sweep revokes the previous entry");
+        a=start();cfg.SweepVisible=true;
+        Check(a.Probe(child,7000)==reject,"Changing the visible sweep policy revokes late recovery");
+        a=start();cfg.Stopped=()=>true;
+        Check(!a.Quiet&&a.Probe(child,7000)==reject,"Stop wins over an otherwise valid late arrival");
     }
     static void ManualReturn(){
         var cfg=new Options{Sweep=true,Folders=true,Priority=true,Quiet=true,Protect=true};
@@ -223,10 +284,12 @@ internal static class UpgradeTests {
     }
     static int Main(){
         try{
-            Pacing();Input();Boundaries();Reporting();ManualReturn();NoSend();FolderPriority();
+            Pacing();Input();Boundaries();Reporting();ManualReturn();NoSend();FolderPriority();LateArrival();
             int flows=FlowTests.Run(),hot=HotTests.Run(),settings=SettingsTests.Run();
+            if(LatencyTests.Run()!=11)throw new Exception("Unexpected latency test count");
+            if(PatrolTests.Run()!=27)throw new Exception("Unexpected patrol test count");
             Console.WriteLine("Checked timing/input/paths={0} flows={1} hot={2} settings={3}",count,flows,hot,settings);
-            if(count!=70||flows!=64||hot!=20||settings!=4)throw new Exception("Unexpected test count");
+            if(count!=93||flows!=64||hot!=20||settings!=4)throw new Exception("Unexpected test count");
             return 0;
         }catch(Exception e){Console.Error.WriteLine(e);return 1;}
     }

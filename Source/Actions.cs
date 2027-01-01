@@ -62,12 +62,7 @@ internal class DesktopActions : IActions,IDispatchState {
         return false;
     }
     static bool StillHere(Surface p,Node n){
-        if(n==null||n.El==null||n.R.IsEmpty||!Win.CanUse(p))return false;
-        var c=n.El.Current;
-        if(c.IsOffscreen!=p.BufferedRow(n)||!c.IsEnabled||c.IsPassword||c.ClassName!=n.Css||c.ControlType.ProgrammaticName!="ControlType."+n.Role)return false;
-        if(n.Role!="Edit"&&(c.Name??"").Trim()!=n.Text)return false;
-        if(n.Runtime.Length>0&&String.Join(".",n.El.GetRuntimeId())!=n.Runtime)return false;
-        return true;
+        return Win.CanUse(p)&&Scanner.CurrentNode(p,n,false);
     }
     bool Invoke(Operation act,Surface p,Node n) {
         if(!Allowed(act)||!StillHere(p,n))return false;

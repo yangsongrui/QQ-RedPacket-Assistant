@@ -25,7 +25,7 @@ internal sealed class Observer {
             Interlocked.Exchange(ref opt.FolderReturnRequest,key);
     }
     internal void SetSweep(bool enabled,bool always,bool folder){
-        bool change=enabled!=opt.Sweep||folder!=opt.Folders;
+        bool change=enabled!=opt.Sweep||folder!=opt.Folders||always!=opt.SweepVisible;
         opt.SweepVisible=always;opt.Folders=folder;opt.Sweep=enabled;
         if(change){
             Interlocked.Increment(ref opt.FolderEpoch);
@@ -51,6 +51,7 @@ internal sealed class Observer {
     }
     void Loop(){
         var meter=Stopwatch.StartNew();
+        opt.ElapsedMs=()=>meter.ElapsedMilliseconds;
         var scan=new Scanner(opt.Quiet,opt.Protect,true);
         var guard=scan.Protect?new ChatGuard{Priority=opt.Priority,InputMode=opt.InputMode}:null;
         var flow=new WindowFlows(opt,new DesktopActions(opt),delegate(string s){if(!opt.Stopped())Log(s);});
@@ -67,6 +68,7 @@ internal sealed class Observer {
                 if(previous>=0)flow.T.PeriodMs=(int)Math.Min(99999,start-previous);
                 previous=start;
                 try{
+                    int version=wake==null?0:wake.Version;
                     var pages=scan.Read();
                     if(opt.Stopped())break;
                     if(scan.Ambiguous){
@@ -88,12 +90,13 @@ internal sealed class Observer {
                     }else if(qqActive)pages.Clear();
                     else if(opt.Quiet)pages.RemoveAll(p=>!Win.CanRead(p));
                     yielding=pages.Any(p=>p.Permit!=null&&p.Permit.YieldInput);
-                    if(wake!=null)wake.Watch(pages);
+                    bool unsafeGap=qqActive||front==IntPtr.Zero||scan.Faults!=0;
+                    var reload=unsafeGap?IntPtr.Zero:scan.ReloadingTray;
+                    if(wake!=null)wake.Watch(pages,reload);
                     flow.T.Build=scan.Build;flow.T.ScanMs=scan.LastMs;
                     flow.Frame(pages,meter.ElapsedMilliseconds);
                     if(!opt.Stopped()&&opt.Priority&&guard!=null&&!guard.Interrupted){
-                        bool unsafeGap=qqActive||front==IntPtr.Zero||scan.Faults!=0;
-                        sweep.Scan(pages,flow,meter.ElapsedMilliseconds,unsafeGap?IntPtr.Zero:scan.ReloadingTray,unsafeGap);
+                        sweep.Scan(pages,flow,meter.ElapsedMilliseconds,reload,unsafeGap,()=>wake!=null&&wake.Version!=version);
                     }
                     if(guard!=null&&guard.Interrupted){
                         flow.T.Status="检测到焦点转移，已停止";Log("焦点转到后台目标窗口，已停止所有操作。请确认窗口状态后再启动。");
@@ -117,7 +120,7 @@ internal sealed class Observer {
                     if(stop.WaitOne(350))break;
                 }
                 int polling=opt.Priority&&scan.ListReloading?Math.Max(1,flow.T.Windows):flow.T.Windows;
-                bool busy=flow.Occupied;
+                bool busy=flow.Occupied||flow.FreshNeeded||sweep.Recheck;
                 long elapsed=meter.ElapsedMilliseconds-start;
                 int delay=Delay(opt.Priority,guard!=null,opt.Quiet,polling,busy,scan.LastMs,elapsed);
                 if(yielding)delay=Math.Max(delay,(int)Math.Max(16,100-elapsed));

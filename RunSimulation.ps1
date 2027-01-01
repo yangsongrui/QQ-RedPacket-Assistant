@@ -8,12 +8,12 @@ $results=Join-Path $PSScriptRoot 'Results'
 $groups=@(
     @{Id='policy'; Script='ProtectionTests.ps1'; Pass='^PASS '; Count=203; Params=@{}},
     @{Id='rules'; Script='Build.ps1'; Pass='^OK '; Count=130; Params=@{Tests=$true}},
-    @{Id='upgrade'; Script='UpgradeTests.ps1'; Pass='^PASS '; Count=158; Params=@{}}
+    @{Id='upgrade'; Script='UpgradeTests.ps1'; Pass='^PASS '; Count=219; Params=@{}}
 )
 if (-not $Pure) {
     $groups+=@(
         @{Id='native'; Script='ChatFixture.ps1'; Pass='^PASS '; Count=10; Params=@{}},
-        @{Id='web'; Script='GuardWebFixture.ps1'; Pass='^PASS '; Count=57; Params=@{SdkRoot=$SdkRoot}},
+        @{Id='web'; Script='GuardWebFixture.ps1'; Pass='^PASS '; Count=66; Params=@{SdkRoot=$SdkRoot}},
         @{Id='controls'; Script='Fixture.ps1'; Pass='^PASS '; Count=10; Params=@{}},
         @{Id='tray'; Script='TrayFixture.ps1'; Pass='^PASS '; Count=12; Params=@{SdkRoot=$SdkRoot}}
     )

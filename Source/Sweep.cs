@@ -152,11 +152,13 @@ internal sealed class PagePlan {
         }
         double target=Pending?Goal:rebind>=0?rebind:Last;
         Pending=false;from=p;rebind=target;rebinds=Tries=0;Hold=now;before="";
+        if(p<=Math.Min(.55,Step(v)*.08))lastHead=now;
         return true;
     }
-    internal double Next(double p,double v,long now,string signature,bool interleave,Func<double,double> revisit=null){
+    internal double Next(double p,double v,long now,string signature,bool interleave,Func<double,double> revisit=null,double loaded=1){
         Done=false;
         if(!Valid(p,v)||now<Hold||signature.Length==0)return Wait;
+        bool slow=false;
         double step=Step(v),eps=Math.Min(0.55,step*.08);
         if(rebind>=0){
             if(Math.Abs(p-rebind)>eps){
@@ -175,6 +177,7 @@ internal sealed class PagePlan {
                     Reset();Hold=now+1200;return Wait;
                 }
             }
+            slow=now-Sent>=300;
             Pending=false;Tries=0;
         }else if(Begun&&(Math.Abs(p-Last)>eps||Math.Abs(View-v)>Math.Max(0.2,View*.12))){
             Reset();Hold=now+320;return Wait;
@@ -188,8 +191,9 @@ internal sealed class PagePlan {
             // One optional extra page after the top check. Always return to
             // the saved cursor before scheduling any further priority work.
             if(!VisitingHot){
+                bool spare=!slow&&now-lastHead<650;
                 lastHead=now;
-                if(revisit!=null&&Resume>eps){
+                if(spare&&revisit!=null&&Resume>eps){
                     double extra=revisit(Resume);
                     if(extra>=step&&extra<=100&&Math.Abs(extra-Resume)>=step){
                         VisitingHot=true;return extra;
@@ -199,16 +203,24 @@ internal sealed class PagePlan {
             AtHead=VisitingHot=false;
             if(Resume>eps){double q=Resume;Resume=0;return q;}
         }
+        // A complete buffered tail needs no last scroll to an identical set
+        // of rows. The extra distance is measured after the viewport bottom.
+        double stride=loaded>1&&loaded<=2?loaded:1;
+        double tail=100*v/Math.Max(.001,100-v)*(stride-1);
         Pages++;
-        if(p>=100-Math.Min(.012,eps)||v>=99.95){
+        if(p>=100-Math.Min(.012,eps)||v>=99.95||p>eps&&tail>0&&p+tail>=100-.001){
             Done=true;Turns++;Begun=false;Hops=0;Hold=now+(v>=99.95?1300:0);
             return p>eps?0:Wait;
         }
-        var next=Math.Min(100,p+step);
-        // On fast large lists fit up to five pages in a short interval.
-        // Slower QQ renderers retain the original 3-page head cadence.
-        if(interleave&&p>eps&&++Hops>=3&&(v>=4||Hops>=5||now-lastHead>=430)){
-            Hops=0;Resume=next;AtHead=true;return 0;
+        // Use only the contiguous rows already examined in THIS frame.
+        // A slow renderer needs the head on the very next hop, not after a
+        // fixed number of pages. Save the deep cursor before coming back.
+        var next=Math.Min(100,p+step*stride);
+        if(interleave&&p>eps){
+            Hops++;
+            if(slow||now-lastHead>=510||Hops>=3&&(v>=4||Hops>=5||now-lastHead>=430)){
+                Hops=0;Resume=next;AtHead=true;return 0;
+            }
         }
         return next;
     }
@@ -218,7 +230,7 @@ internal sealed class PagePlan {
 // Do not focus it, move the system cursor or generate system input.
 internal sealed class ListScroll {
     UI live;
-    ScrollPattern scroll;
+    CacheRequest request;
     string runtime="";
     int pid;
     IntPtr hwnd;
@@ -244,6 +256,25 @@ internal sealed class ListScroll {
         }
         return filled>=list.R.Height*.84;
     }
+    // QQ often exposes more rows than fit on screen. A count cannot tell
+    // which side of the viewport they are on. Measure only a connected run
+    // of distinct, accessible rows below the top of the current list.
+    internal static double Loaded(Surface p,Node list){
+        if(list==null||list.R.Height<1||list.R.Width<1||p.Permit==null||
+           !p.Permit.MainPriority||p.Permit.YieldInput||!p.Snapshot)return 1;
+        var ids=new HashSet<string>();
+        int end=list.R.Top,rows=0;
+        foreach(var n in p.Rows.Where(r=>r.R.Bottom>list.R.Top&&r.Parents().Contains(list)).OrderBy(r=>r.R.Top)){
+            var r=n.R;
+            if(!n.Clickable||n.Role!="Group"||String.IsNullOrEmpty(n.Runtime)||!ids.Add(n.Runtime)||
+               r.Width<list.R.Width*.8||r.Left<list.R.Left-2||r.Right>list.R.Right+2||
+               r.Height<8||r.Height>list.R.Height/2||r.Top>end+1||rows>0&&r.Top<end-1||
+               Folders.Title(n).Length==0)break;
+            end=r.Bottom;rows++;
+            if(end-list.R.Top>=2*list.R.Height)break;
+        }
+        return rows>=3?Math.Max(1,Math.Min(2,(end-list.R.Top)/(double)list.R.Height)):1;
+    }
     internal static bool ActiveList(Surface p,Node list){
         if(list==null||p.Permit==null||!p.Permit.MainPriority||p.Permit.YieldInput||p.Permit.Detached||!Win.CanRead(p)||!IsWindowEnabled(p.H))return false;
         if(p.Elements.Any(n=>Rules.IsClose(n)||n.Has("context-menu")||n.Has("multi-select")||
@@ -263,8 +294,9 @@ internal sealed class ListScroll {
         if(!GetCursorPos(out pt))return true;
         return Win.InWindow(p.H,pt)&&list.R.Contains(pt);
     }
-    internal void Clear(){live=null;scroll=null;runtime="";pid=0;hwnd=IntPtr.Zero;}
-    bool Bind(Surface p,Node list) {
+    internal void Clear(){live=null;runtime="";pid=0;hwnd=IntPtr.Zero;}
+    bool Bind(Surface p,Node list,out double pos,out double view) {
+        pos=view=0;
         if(!ActiveList(p,list))return false;
         if(live==null||p.H!=hwnd||p.Pid!=pid||runtime!=list.Runtime){
             Clear();
@@ -276,47 +308,44 @@ internal sealed class ListScroll {
         }
         // Refresh all safety properties in one provider round trip. Never
         // reuse cached values between a read and the final move check.
-        var request=new CacheRequest{TreeScope=TreeScope.Element,AutomationElementMode=AutomationElementMode.None};
-        request.Add(UI.IsEnabledProperty);request.Add(UI.IsOffscreenProperty);request.Add(UI.IsPasswordProperty);
-        request.Add(UI.ControlTypeProperty);request.Add(UI.ClassNameProperty);request.Add(UI.BoundingRectangleProperty);
-        request.Add(UI.RuntimeIdProperty);
+        if(request==null){
+            request=new CacheRequest{TreeScope=TreeScope.Element,AutomationElementMode=AutomationElementMode.None};
+            foreach(var prop in new[]{UI.IsEnabledProperty,UI.IsOffscreenProperty,UI.IsPasswordProperty,
+                UI.ControlTypeProperty,UI.ClassNameProperty,UI.BoundingRectangleProperty,UI.RuntimeIdProperty,
+                UI.IsScrollPatternAvailableProperty,ScrollPattern.VerticallyScrollableProperty,
+                ScrollPattern.VerticalScrollPercentProperty,ScrollPattern.VerticalViewSizeProperty})request.Add(prop);
+        }
         var snapshot=live.GetUpdatedCache(request);
         var c=snapshot.Cached;
         if(!c.IsEnabled||c.IsOffscreen||c.IsPassword||c.ControlType!=ControlType.Pane||
            !c.ClassName.Split(' ').Contains("recent-contact-list")||Win.Bounds(c.BoundingRectangle)!=list.R||
-           String.Join(".",(int[])snapshot.GetCachedPropertyValue(UI.RuntimeIdProperty))!=runtime){Clear();return false;}
-        return true;
+           Scanner.RuntimeOf(snapshot)!=runtime){Clear();return false;}
+        if(!(bool)snapshot.GetCachedPropertyValue(UI.IsScrollPatternAvailableProperty)){
+            if(p.Rows.Any(n=>n.Offscreen||n.R.Top<list.R.Top-3||n.R.Bottom>list.R.Bottom+3))return false;
+            view=100;return true;
+        }
+        if(!(bool)snapshot.GetCachedPropertyValue(ScrollPattern.VerticallyScrollableProperty,true)){view=100;return true;}
+        pos=(double)snapshot.GetCachedPropertyValue(ScrollPattern.VerticalScrollPercentProperty,true);
+        view=(double)snapshot.GetCachedPropertyValue(ScrollPattern.VerticalViewSizeProperty,true);
+        return PagePlan.Valid(pos,view);
     }
     internal bool Read(Surface p,Node list,out double pos,out double view){
         pos=view=0;
-        try{
-            if(!Bind(p,list))return false;
-            if(scroll==null){
-                object value;
-                if(!live.TryGetCurrentPattern(ScrollPattern.Pattern,out value)){
-                    if(p.Rows.Any(n=>n.Offscreen||n.R.Top<list.R.Top-3||n.R.Bottom>list.R.Bottom+3))return false;
-                    view=100;return true;
-                }
-                scroll=(ScrollPattern)value;
-            }
-            if(!scroll.Current.VerticallyScrollable){view=100;return true;}
-            pos=scroll.Current.VerticalScrollPercent;view=scroll.Current.VerticalViewSize;
-            return PagePlan.Valid(pos,view);
-        }catch{Clear();return false;}
+        try{return Bind(p,list,out pos,out view);}catch{Clear();return false;}
     }
     internal bool Move(Surface p,Node list,double target,Func<bool> stop){
-        if(target<0||target>100||double.IsNaN(target)||stop()||scroll==null)return false;
+        if(target<0||target>100||double.IsNaN(target)||stop()||live==null)return false;
         try{
-            if(!Bind(p,list)||scroll==null||!scroll.Current.VerticallyScrollable||stop())return false;
+            double startPos,startView,pos,view;
+            if(!Bind(p,list,out startPos,out startView)||startView>=99.95||stop())return false;
             if(PointerBusy(p,list)||!ActiveList(p,list)||stop())return false;
             var anchor=p.Rows.Where(n=>n.Live&&list.R.Contains(n.R)&&n.Parents().Contains(list))
                 .OrderBy(n=>Math.Abs(Win.Center(n.R).Y-Win.Center(list.R).Y)).FirstOrDefault();
             if(anchor==null)return false;
 
             var service=AccessibleList.Service(TrayAction.ScrollAnchor(p,anchor));
-            if(service==null||stop()||!ActiveList(p,list)||!Bind(p,list)||PointerBusy(p,list))return false;
-            double view=scroll.Current.VerticalViewSize,pos=scroll.Current.VerticalScrollPercent;
-            if(!PagePlan.Valid(pos,view))return false;
+            if(service==null||stop()||!ActiveList(p,list)||!Bind(p,list,out pos,out view)||PointerBusy(p,list))return false;
+            if(view!=startView||pos!=startPos)return false;
             int offset=(int)Math.Round((target-pos)*list.R.Height*(100.0-view)/(100.0*view));
             if(stop()||!Win.CanRead(p)||p.Permit.BlockedNow(p))return false;
             int hr=service.ScrollToPoint(0,anchor.R.Left-(list.R.Left-p.Root.R.Left),anchor.R.Top-offset-(list.R.Top-p.Root.R.Top));
@@ -329,6 +358,23 @@ internal sealed class ListScroll {
     }
 }
 
+// Measure observed time away from a fully loaded head. Ordinary scan period,
+// time in a wallet popup and the time of the sender's message are different.
+internal sealed class HeadTiming {
+    long last=-1;
+    bool away;
+    internal void Clear(){last=-1;away=false;}
+    internal void Leave(){away=last>=0;}
+    internal void Observe(double pos,double view,long now,Totals totals){
+        if(!PagePlan.Valid(pos,view)||now<last){Clear();return;}
+        if(pos>Math.Min(.012,PagePlan.Step(view)*.08)){Leave();return;}
+        if(away&&last>=0&&now>last){
+            totals.HeadGapMs=(int)Math.Min(Int32.MaxValue,now-last);
+            totals.PeakHeadMs=Math.Max(totals.PeakHeadMs,totals.HeadGapMs);
+        }
+        last=now;away=false;
+    }
+}
 internal sealed class VisitCounts {
     readonly HashSet<string> seen=new HashSet<string>(),quiet=new HashSet<string>(),nested=new HashSet<string>();
     readonly HashSet<string> round=new HashSet<string>(),roundMuted=new HashSet<string>();
@@ -480,6 +526,58 @@ internal sealed class FolderReturn {
     }
 }
 
+// A slow transition may complete while the reader is stalled. This proof is
+// created before one tray Enter and retained only if that invocation succeeds.
+// A timestamp is sufficient to veto recovery after input. No input is recorded.
+internal sealed class FolderArrival {
+    internal enum Status { Reject, Wait, Verified }
+    readonly Options cfg;
+    readonly Func<uint?> lastInput;
+    readonly uint? stamp;
+    readonly int epoch,pid;
+    readonly IntPtr handle,front;
+    readonly bool visible;
+    readonly long sent;
+    readonly string pane,selected,topic;
+    string candidate;
+    long first;
+    internal FolderArrival(Options options,Surface p,long now,Func<uint?> input){
+        cfg=options;epoch=Volatile.Read(ref cfg.FolderEpoch);visible=cfg.SweepVisible;
+        pid=p.Pid;handle=p.H;front=p.Permit.Front;sent=now;
+        var list=ListScroll.Pane(p);
+        pane=list==null?null:list.Runtime;selected=p.Selected;topic=ChatGuard.Topic(p);
+        lastInput=input;
+        if(p.Tray&&pane!=null&&Same(p))stamp=input();
+    }
+    bool Same(Surface p){
+        return p!=null&&p.Tray&&p.H==handle&&p.Pid==pid&&pid>0&&handle!=IntPtr.Zero&&
+            p.Permit!=null&&p.Permit.ProcessId==pid&&p.Permit.Target==handle&&p.Permit.Front==front&&
+            front!=IntPtr.Zero&&front!=handle&&p.Permit.MainPriority&&!p.Permit.Detached&&!p.Permit.InQQ&&!p.Permit.YieldInput;
+    }
+    internal bool Quiet {
+        get{return stamp.HasValue&&FolderReturn.Enabled(cfg)&&cfg.SweepVisible==visible&&
+            Volatile.Read(ref cfg.FolderEpoch)==epoch&&lastInput()==stamp;}
+    }
+    internal bool Current(Surface p,long now){return now>=sent&&now-sent<60000&&Same(p)&&Quiet;}
+    // A still-loading list has a shorter bound. The one-minute limit only
+    // accommodates a late observation of a sublist that has already arrived.
+    internal bool Loading(long now){return candidate==null&&now>=sent&&now-sent<15000&&Quiet;}
+    internal Status Probe(Surface p,long now){
+        if(!Current(p,now))return Status.Reject;
+        string id=FolderReturn.Identity(p);
+        if(id==null){
+            var list=ListScroll.Pane(p);
+            if(!Loading(now)||list==null||list.Runtime!=pane||ListScroll.Switching(p)||
+                Folders.Header(p)==null||p.Selected!=selected||ChatGuard.Topic(p)!=topic||
+                p.Elements.Any(Rules.IsClose)||ChatGuard.Editing(p))return Status.Reject;
+            return Status.Wait;
+        }
+        if(candidate==null){candidate=id;first=now;return Status.Wait;}
+        if(candidate!=id||now<first||now-first>1200)return Status.Reject;
+        return now-first<50?Status.Wait:Status.Verified;
+    }
+}
+
 internal sealed class FolderVisit {
     enum Mode { Idle,Opening,Checking,Leaving,Finding,Confirm }
     Mode state;
@@ -487,6 +585,10 @@ internal sealed class FolderVisit {
     // several seconds. Wait for the transition, never dispatch a second click.
     const int TrayTransition=6500;
     bool fromTray;
+    readonly Options cfg;
+    readonly Func<uint?> input;
+    FolderArrival arrival;
+    bool late;
     long resumeEntry;
     long until,lastEntry=-60000,lastCheck=-60000;
     string anchor="",topic="",lastStamp="",ownedPane="",ownedBack="";
@@ -495,14 +597,24 @@ internal sealed class FolderVisit {
     int lastRound=-1;
     double at;
     internal readonly PagePlan Inner=new PagePlan();
+    internal FolderVisit(Options options,Func<uint?> lastInput){cfg=options;input=lastInput;}
     internal bool Active{get{return state!=Mode.Idle;}}
     internal bool SameDisplay(Surface p){return fromTray==p.Tray;}
+    internal bool Current(Surface p,long now){return !late||arrival!=null&&arrival.Current(p,now);}
+    internal bool Revoked{get{return late&&(arrival==null||!arrival.Quiet);}}
+    internal void DropProof(long now){
+        arrival=null;
+        if(late){Cancel();HoldEntry(now);}
+    }
     internal bool WaitingForView(long now){
-        return fromTray&&now<until&&(state==Mode.Opening||state==Mode.Leaving);
+        if(!fromTray)return false;
+        if(now<until)return state==Mode.Opening&&!late||state==Mode.Leaving&&!Revoked;
+        return state==Mode.Opening&&arrival!=null&&arrival.Loading(now);
     }
     internal bool Nesting{get{return state==Mode.Opening||state==Mode.Checking||state==Mode.Leaving;}}
     internal void Cancel(){
         state=Mode.Idle;Inner.Reset();anchor=topic=ownedPane=ownedBack="";until=0;missingSince=-1;
+        arrival=null;late=false;
     }
     internal void Remember(Surface p,double pos){
         if(Active||Folders.Inside(p))return;
@@ -529,7 +641,9 @@ internal sealed class FolderVisit {
         }
         lastEntry=now;
         var call=Stopwatch.StartNew();
+        var proof=p.Tray?new FolderArrival(cfg,p,now,input):null;
         if(!Folders.Invoke(p,FolderAction.Enter,stamp,abort,flows:flows))return false;
+        arrival=proof;
         lastStamp=stamp;lastCheck=now;lastRound=round;
         fromTray=p.Tray;
         state=Mode.Opening;until=now+call.ElapsedMilliseconds+(fromTray?TrayTransition:2000);return true;
@@ -539,10 +653,23 @@ internal sealed class FolderVisit {
     // result owns the next action. Looking at identities never invokes Back.
     internal void Track(Surface p,long now,Action<string> log){
         if(state==Mode.Opening){
-            if(now>=until){Cancel();log("群助手切页超时，未自动返回。");return;}
+            if(late||now>=until){
+                var result=arrival==null?FolderArrival.Status.Reject:arrival.Probe(p,now);
+                if(result==FolderArrival.Status.Reject){
+                    Cancel();if(fromTray)HoldEntry(now);
+                    log("群助手切页超时，未自动返回。");return;
+                }
+                late=true;
+                if(result==FolderArrival.Status.Wait)return;
+                // A long stall must not exhaust the normal revisit interval
+                // and immediately send another Enter for the same summary.
+                lastCheck=now;
+                log("群助手切页较慢，已连续核对同一托盘子页。");
+            }
             if(!Folders.CleanSublist(p))return;
             var back=Folders.Back(p);
             if(back==null)return;
+            if(!late)arrival=null;
             ownedPane=ListScroll.Pane(p).Runtime;ownedBack=back.Runtime;
             if(!visitReported){log("已进入群助手，正在检查折叠会话。");visitReported=true;}
             state=Mode.Checking;Inner.Reset();until=now+7000;
@@ -563,7 +690,8 @@ internal sealed class FolderVisit {
     internal bool Expired(long now){return state==Mode.Checking&&missingSince<0&&now>=until;}
     internal void Leave(Surface p,long now,Func<bool> abort,Action<string> log){
         var call=Stopwatch.StartNew();
-        if(Folders.Invoke(p,FolderAction.Back,"",abort)){
+        var id=late?FolderReturn.Identity(p):null;
+        if((!late||id!=null)&&Folders.Invoke(p,FolderAction.Back,"",abort,id)){
             state=Mode.Leaving;until=now+call.ElapsedMilliseconds+(fromTray?TrayTransition:1800);
         }else if(now>=until){Cancel();log("群助手返回控件已变化，已停止自动返回。");}
     }
@@ -635,8 +763,9 @@ internal sealed class RangeScan {
     readonly Action<string> log;
     readonly ListScroll bar=new ListScroll();
     readonly VisitCounts counts=new VisitCounts();
+    readonly HeadTiming head=new HeadTiming();
     readonly PagePlan outer=new PagePlan();
-    readonly FolderVisit folder=new FolderVisit();
+    readonly FolderVisit folder;
     readonly FolderReturn manual=new FolderReturn();
     long pause,warning=-20000,lastList;
     bool lastAuto,ourScroll;
@@ -644,16 +773,19 @@ internal sealed class RangeScan {
     long reportAt;
     int pid;
     IntPtr handle;
-    internal RangeScan(Options options,Action<string> notify){cfg=options;log=notify;}
+    internal RangeScan(Options options,Action<string> notify,Func<uint?> lastInput=null){
+        cfg=options;log=notify;folder=new FolderVisit(options,lastInput??Win.InputStamp);
+    }
     internal static bool Allowed(Options options,Surface p){
         return options.Sweep&&options.Quiet&&options.Protect&&options.Follow&&options.Priority&&
            !options.ObserveOnly&&!options.Stopped()&&p!=null&&p.Permit!=null&&p.Permit.MainPriority&&
            !p.Permit.YieldInput&&!p.Permit.Detached&&(options.SweepVisible||!p.Permit.InQQ);
     }
     void Clear(){
-        bar.Clear();outer.Reset();folder.Cancel();counts.Restart();ourScroll=false;manual.Clear();
+        bar.Clear();outer.Reset();folder.Cancel();counts.Restart();head.Clear();ourScroll=false;manual.Clear();
     }
     internal void CancelReturn(Totals t){
+        folder.DropProof(lastList);
         Interlocked.Exchange(ref cfg.FolderReturnRequest,null);t.FolderReturnKey=null;manual.Clear();
     }
     void OfferReturn(Surface p,string request,Totals t,long now){
@@ -669,7 +801,16 @@ internal sealed class RangeScan {
         log(sent?"已按你的指令请求返回主列表，不重复点击。":"当前页面无法核对，未重复请求返回。");
         pause=now+(sent?300:750);
     }
-    internal void Scan(List<Surface> pages,WindowFlows flows,long now,IntPtr reloadingTray=default(IntPtr),bool unsafeGap=false){
+    internal bool Recheck {get;private set;}
+    internal void Scan(List<Surface> pages,WindowFlows flows,long now,IntPtr reloadingTray=default(IntPtr),
+                       bool unsafeGap=false,Func<bool> changed=null){
+        // Give a change that arrived DURING a scan one fresh look before
+        // scrolling. A noisy renderer can never defer two passes in a row.
+        bool secondLook=Recheck;Recheck=false;
+        Func<bool> refresh=()=>{
+            if(!secondLook&&changed!=null&&changed())Recheck=true;
+            return Recheck;
+        };
         var t=flows.T;t.Wide=cfg.Priority;
         var request=manual.Begin(cfg,t,now);
         if(!t.Wide)return;
@@ -682,6 +823,7 @@ internal sealed class RangeScan {
                    folder.WaitingForView(now)&&Win.Owner(handle)==pid&&Win.TrayHidden(handle)){
                     t.RangeState="等待托盘会话列表加载";bar.Clear();return;
                 }
+                folder.DropProof(now);
                 if(unsafeGap||!cfg.Folders||!cfg.Sweep||now-lastList>350){
                     Clear();log("未能持续核对群助手所在窗口，已暂停自动返回。");
                 }
@@ -695,8 +837,10 @@ internal sealed class RangeScan {
         }
         // User takeover invalidates folder ownership before any busy/pause
         // early return. Yielding must never trigger the normal auto-return.
+        if(unsafeGap||!folder.Current(p,now))folder.DropProof(now);
         if(folder.Active&&(p.Permit.InQQ||p.Permit.YieldInput||!cfg.Folders||!folder.SameDisplay(p)))Clear();
         if(p.Permit.YieldInput){
+            head.Clear();
             t.RangeState="正在使用 QQ，暂停翻页";return;
         }
         bool inner=Folders.Inside(p);
@@ -716,17 +860,19 @@ internal sealed class RangeScan {
         // Re-entering QQ gives the user the list at its current position.
         // Never perform a final scroll-to-top after permission was revoked.
         if(!Allowed(cfg,p)){
+            head.Clear();
             if(ourScroll)Clear();
             t.RangeState="QQ 在前台，暂停翻页";
             return;
         }
+        if(refresh()){t.RangeState="会话有更新，优先复查红包";return;}
         var list=ListScroll.Pane(p);
         if(list==null||!ListScroll.ActiveList(p,list)){t.RangeState="等待可用会话栏";return;}
         if(ListScroll.PointerBusy(p,list)||(!p.Tray&&p.Permit.InQQ&&Win.MouseBusy)){
             t.RangeState="正在使用列表，暂停翻页";pause=now+420;return;
         }
         try{
-            Func<bool> stop=()=>!Allowed(cfg,p)||!Win.CanRead(p);
+            Func<bool> stop=()=>!Allowed(cfg,p)||!Win.CanRead(p)||folder.Revoked;
             // An unscrollable child view must not keep a verified visit open
             // forever. The same live Back checks apply even at the time limit.
             if(folder.Expired(now)){
@@ -742,6 +888,7 @@ internal sealed class RangeScan {
             if(view<99.95&&!ListScroll.Filled(p,list)){
                 t.RangeState="等待会话行加载";return;
             }
+            if(!inner&&!folder.Active)head.Observe(pos,view,now,t);
             if(folder.Active){
                 if(folder.Continue(p,list,pos,view,now,t,bar,()=>stop()||!cfg.Folders,log)){
                     if(!folder.Active){
@@ -754,19 +901,21 @@ internal sealed class RangeScan {
             if(cfg.Folders&&!p.Permit.InQQ&&!inner){
                 folder.Remember(p,pos);
                 if(folder.TryEnter(p,now,t.Rounds,!outer.Begun,pos,flows,()=>stop()||!cfg.Folders)){
+                    head.Leave();
+                    if(unsafeGap)folder.DropProof(now);
                     bar.Clear();t.RangeState="进入群助手";return;
                 }
             }
             string signature=VisitCounts.Signature(p);
             bool started=outer.Begun;
             cfg.Hot.Locate(p,list,pos,view,now);
-            double goal=outer.Next(pos,view,now,signature,true,resume=>cfg.Hot.Revisit(p,view,resume,now));
+            double goal=outer.Next(pos,view,now,signature,true,resume=>cfg.Hot.Revisit(p,view,resume,now),ListScroll.Loaded(p,list));
             if(!started&&outer.Begun){counts.Restart();counts.Observe(p,false,t);}
             if(outer.Done){
                 counts.Complete(t,now-outer.Started);
                 var mode=p.Tray?"托盘":p.Permit.InQQ?"前台":"后台";
                 if(t.Rounds==1||completedMode!=mode||now-reportAt>=60000){
-                    log(mode+"巡检已到列表末尾，第 "+t.Rounds+" 轮检查 "+t.LastSize+" 个会话名称，用时 "+
+                    log(mode+"巡检已覆盖列表末行，第 "+t.Rounds+" 轮检查 "+t.LastSize+" 个会话名称，用时 "+
                         (t.LastSpan/1000.0).ToString("0.0")+" 秒。");
                     reportAt=now;completedMode=mode;
                 }
@@ -774,9 +923,9 @@ internal sealed class RangeScan {
             t.RangeState=view>=99.95?"会话栏已全部显示":(p.Tray?"托盘":p.Permit.InQQ?"前台":"后台")+"巡检 "+(int)Math.Round(pos)+"%";
             if(outer.VisitingHot)t.RangeState="回访高频红包会话";
             if(goal<0)return;
-            if(bar.Move(p,list,goal,stop)){
+            if(bar.Move(p,list,goal,()=>stop()||refresh())){
                 outer.Asked(goal,signature,now);ourScroll=true;t.Pages++;
-            }else{outer.Missed(pos,goal,now);t.RangeState="会话行刷新，原位重试";}
+            }else{outer.Missed(pos,goal,now);t.RangeState=Recheck?"会话有更新，优先复查红包":"会话行刷新，原位重试";}
         }catch{
             if(now-warning>18000){log("会话栏正在刷新，暂时保留当前页检测。");warning=now;}
             bar.Clear();t.RangeState="重新核对会话栏";pause=now+510;

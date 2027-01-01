@@ -120,10 +120,7 @@ internal static class TrayAction {
         var found=Resolve(s,target);
         if(found==null||abort()||!Matches(found,target)||!Win.CanUse(s))return false;
         // Recheck the original UI Automation node to reject recycled list rows.
-        var c=target.El.Current;
-        if(!c.IsEnabled||c.IsOffscreen!=s.BufferedRow(target)||c.IsPassword||c.ClassName!=target.Css||Win.Bounds(c.BoundingRectangle)!=target.R)return false;
-        if(target.Text.Length>0&&(c.Name??"").Trim()!=target.Text)return false;
-        if(target.Runtime.Length==0||String.Join(".",target.El.GetRuntimeId())!=target.Runtime)return false;
+        if(!Scanner.CurrentNode(s,target,true))return false;
         if(target.Has("recent-contact-item")) {
             var texts=target.All().Where(n=>n.Role=="Text"&&n.Text.Length>0).ToList();
             if(texts.Count<2||texts.Count>24||texts.Any(t=>t.El==null||(t.El.Current.Name??"").Trim()!=t.Text))return false;

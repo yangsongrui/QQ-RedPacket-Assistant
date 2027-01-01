@@ -64,6 +64,9 @@ internal static class Timing {
             }
             foreach(int rows in new[]{10,100,500,1000,3000})
                 Console.WriteLine("Page plan: {0} rows, 10 per view, stable after 95ms, {1} moves before end",rows,Scroll(rows));
+#if WITH_PATROL
+            PatrolModel.Report();
+#endif
             Console.WriteLine("Timed scan period: {0} ms with a 22 ms scan and no notifications",
                 22+Observer.Delay(true,true,true,1,false,22,22));
             Parse();return 0;

@@ -12,7 +12,7 @@ using System.Windows.Forms;
 [assembly: System.Reflection.AssemblyTitle("红包助手 · 原生电脑版 QQ")]
 [assembly: System.Reflection.AssemblyProduct("QQNative · 本地窗口助手（非官方）")]
 [assembly: System.Reflection.AssemblyDescription("仅操作原生 QQ 窗口中的红包控件，默认停止。")]
-[assembly: System.Reflection.AssemblyVersion("1.5.1.0")]
+[assembly: System.Reflection.AssemblyVersion("1.5.2.0")]
 
 namespace QQNative {
 internal class Dashboard:Form {
@@ -48,7 +48,7 @@ internal class Dashboard:Form {
     internal Dashboard(bool startInTray=false){
         SuspendLayout();
         startHidden=startInTray;
-        Text="红包助手 1.5.1  ·  原生电脑版 QQ";
+        Text="红包助手 1.5.2  ·  原生电脑版 QQ";
         StartPosition=FormStartPosition.CenterScreen;BackColor=Paper;ForeColor=Ink;
         Font=new Font("Microsoft YaHei UI",10f);
         AutoScaleMode=AutoScaleMode.None;
@@ -430,6 +430,9 @@ internal class Dashboard:Form {
             details.Text=String.Format("当前 {0} 条   ·   累计会话 {1}   ·   免打扰标记 {2}   ·   群助手 {3}   ·   检查间隔 {4} ms",t.Rows,t.Seen,t.SeenMuted,t.SeenFolders,t.PeriodMs);
             version.Text=t.Rounds==0?"会话按名称去重，包含群聊和私聊   ·   翻页 "+t.Pages+" 次":
                 String.Format("上轮 {0} 条   ·   用时 {1:0.0} 秒   ·   预览变化 {2} 次   ·   扫描 {3} ms",t.LastSize,t.LastSpan/1000.0,t.Updates,t.ScanMs);
+            if(wide.Checked&&t.HeadGapMs>0)
+                version.Text=String.Format("{0}   ·   最近回顶间隔 {1} ms   ·   扫描 {2} ms",
+                    t.Rounds==0?"已翻页 "+t.Pages+" 次":String.Format("上轮 {0} 条 / {1:0.0} 秒",t.LastSize,t.LastSpan/1000.0),t.HeadGapMs,t.ScanMs);
         }
         if(receiptKey!=null)status.Text="QQ 有已到账的结果弹窗   ·   可收起后继续巡检";
         if(observer!=null&&!stop.Enabled)status.Text="正在停止…";

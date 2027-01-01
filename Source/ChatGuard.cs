@@ -212,9 +212,10 @@ internal sealed class ChatGuard {
     }
     static bool TitleMatches(Node node,string topic){
         if(node==null||node.El==null)return false;
-        var c=node.El.Current;
+        var check=Scanner.Inspect(node.El);
+        var c=check.Cached;
         return c.IsEnabled&&!c.IsOffscreen&&!c.IsPassword&&Key(c.Name)==topic&&node.Runtime.Length>0&&
-            String.Join(".",node.El.GetRuntimeId())==node.Runtime;
+            Scanner.RuntimeOf(check)==node.Runtime;
     }
     internal IntPtr CurrentFront(){
 #if CHAT_MOCK

@@ -14,6 +14,9 @@ internal sealed class Options {
     internal string DismissRequest;
     internal string FolderReturnRequest;
     internal int FolderEpoch;
+    // The same monotonic clock that supplied Frame(now). Synthetic callers
+    // can omit this to model instantaneous operations on their own timeline.
+    internal Func<long> ElapsedMs;
     internal Func<bool> Stopped=delegate {return false;};
 }
 internal sealed class Totals {
@@ -30,7 +33,8 @@ internal sealed class Totals {
         get {return "已请求开卡 "+Attempts+" 次，确认到账 "+Confirmed+" 次，等待结果 "+
             Math.Max(0,Attempts-Confirmed-Unconfirmed)+" 次。\n"+
             "开卡后未确认 "+Unconfirmed+" 次，结束 "+Ended+"，需手机 "+Phone+"，限制 "+Limited+"，未明 "+Unclear+"。\n"+
-            BeforeOpen+"。\n切群后未匹配到可操作卡片 "+PreviewTimeout+" 次。预览可能过期或重复，不计入开卡次数。";}
+            BeforeOpen+"。\n切群后未匹配到可操作卡片 "+PreviewTimeout+" 次。预览可能过期或重复，不计入开卡次数。"+
+            (HeadGapMs>0?"\n主列表最近回顶间隔 "+HeadGapMs+" 毫秒，本次最长 "+PeakHeadMs+" 毫秒。\n红包各阶段耗时请看运行记录。":"");}
     }
     internal long CreditMs;
     internal string LastReason="";
@@ -56,7 +60,7 @@ internal sealed class Totals {
     }
     internal int Protected,Separate,TrayReady,Deferred;
     internal bool Guarded,Priority;
-    internal int PeriodMs;
+    internal int PeriodMs,HeadGapMs,PeakHeadMs;
     internal bool Wide;
     internal int Seen,SeenMuted,Pages,Rounds,LastSpan,LastSize,LastMuted,SeenFolders;
     internal string RangeState="";
@@ -77,6 +81,7 @@ internal sealed class WindowFlows {
     readonly Flow legacy;
     internal readonly Totals T;
     internal bool Occupied {get{return legacy!=null?legacy.Occupied:slots.Values.Any(x=>x.Flow.Occupied);}}
+    internal bool FreshNeeded {get;private set;}
     // Re-evaluate the live preview immediately before entering a folder.
     // Stale or disabled previews cannot block every pass of the sublist.
     internal bool BeforeFolder(Preview r){
@@ -85,7 +90,7 @@ internal sealed class WindowFlows {
         return !slots.TryGetValue(r.Page.Pid+"/"+r.Page.H.ToInt64(),out slot)||!slot.Flow.Handled(r);
     }
     internal bool Busy(Surface p){
-        if(p.Permit!=null&&p.Permit.YieldInput)return true;
+        if(FreshNeeded||p.Permit!=null&&p.Permit.YieldInput)return true;
         Slot s;
         return legacy!=null?legacy.Occupied||legacy.Tried:
             slots.TryGetValue(p.Pid+"/"+p.H.ToInt64(),out s)&&(s.Flow.Occupied||s.Flow.Tried);
@@ -113,6 +118,7 @@ internal sealed class WindowFlows {
         }
     }
     internal void Frame(List<Surface> pages,long now){
+        FreshNeeded=false;
         if(cfg.Stopped())return;
         cfg.Hot.Observe(pages,now,cfg.Words);T.HotChats=cfg.Hot.Count(now);
         if(legacy!=null){legacy.Frame(pages,now);return;}
@@ -132,6 +138,9 @@ internal sealed class WindowFlows {
             slot.Last=now;
             Update(slot,new List<Surface>{p},now);
             var f=slot.Flow;
+            // Get a new snapshot before spending another provider call on
+            // navigation, including after a rejected call in another window.
+            FreshNeeded|=f.Tried||f.HoldSweep;
             if(canRecover&&!f.Occupied&&!f.Tried&&!p.Permit.YieldInput&&p.Permit.MainPriority&&p.Elements.Any(Rules.IsClose)){
                 var receipt=Rules.Dialog(p,Kind.Common);
                 var key=Rules.ReceiptKey(p,receipt);
@@ -152,6 +161,7 @@ internal sealed class WindowFlows {
         }
     }
     internal void Pause(long now){
+        FreshNeeded=false;
         if(legacy!=null){legacy.Pause(now);return;}
         T.ReceiptKey=null;Interlocked.Exchange(ref cfg.DismissRequest,null);
         foreach(var s in slots.Values)Update(s,null,now);
@@ -174,6 +184,12 @@ internal class Flow {
     readonly Dictionary<string,long> alerts=new Dictionary<string,long>();
     readonly Dictionary<string,long> recent=new Dictionary<string,long>();
     readonly Dictionary<string,RecentMarker> markers=new Dictionary<string,RecentMarker>();
+    // Per-window timing hints only. Never use a timestamp to authorize an
+    // operation. The preview clock follows its original bounded marker.
+    readonly Dictionary<string,long> previewSeen=new Dictionary<string,long>();
+    readonly Dictionary<string,long> cardSeen=new Dictionary<string,long>();
+    long previewAt,sessionAt,originAt,openedAt,claimAt;
+    bool viaPreview;
     readonly Dictionary<string,string> lastStamp=new Dictionary<string,string>();
     Dictionary<string,int> signatures=new Dictionary<string,int>();
     HashSet<string> mutedLast=new HashSet<string>();
@@ -186,6 +202,7 @@ internal class Flow {
     int closeTries;
     bool acted,blockSend,beforeDispatch,cardEnded,awaiting,changedOnHold;
     internal bool Tried {get;private set;}
+    internal bool HoldSweep {get;private set;}
     long endedAt;
     string verifyOpen="";
     internal Flow(Options o,IActions operations,Action<string> log){
@@ -195,6 +212,30 @@ internal class Flow {
     void Note(string key,string what,long now,int limit) {
         long prior;if(alerts.TryGetValue(key,out prior)&&now-prior<limit)return;
         alerts[key]=now;info(what);
+    }
+    long Completed(long now){return cfg.ElapsedMs==null?now:Math.Max(now,cfg.ElapsedMs());}
+    void RememberCards(List<Card> cards,long now){
+        if(!cfg.Priority||cfg.ObserveOnly)return;
+        if(cards.Count==0){cardSeen.Clear();return;}
+        if(cardSeen.Count!=0){
+            foreach(string key in cardSeen.Keys.Where(k=>!cards.Any(c=>c.Token==k)).ToArray())cardSeen.Remove(key);
+        }
+        foreach(var c in cards){
+            if(cardSeen.Count>=80)break;
+            if(!c.Done&&!c.Blocked&&!c.Mobile&&Rules.Ordinary(c.Type)&&!used.ContainsKey(c.Token)&&!cardSeen.ContainsKey(c.Token))
+                cardSeen[c.Token]=now;
+        }
+    }
+    void ReportLatency(long now,string outcome){
+        if(!cfg.Priority||pending==null||!Rules.Ordinary(pending.Type)||acted&&claimAt<0)return;
+        // End at the snapshot that showed the result, before any close call.
+        // Each interval includes validation and the preceding action's effects.
+        long end=Math.Max(now,Math.Max(openedAt,claimAt));
+        string line=viaPreview?"预览→切群 "+(sessionAt-originAt)+" → 开卡 "+(openedAt-sessionAt):
+            "见卡→开卡 "+(openedAt-originAt);
+        line+=claimAt<0?" → "+outcome+" "+(end-openedAt):
+            " → 拆领 "+(claimAt-openedAt)+" → "+outcome+" "+(end-claimAt);
+        info("共 "+(end-originAt)+" 毫秒 · "+line);
     }
     enum Miss { Ended,Phone,Risk,Disabled,Changed,Timeout,Unclear,Stopped }
     void Missed(Miss reason){
@@ -212,8 +253,10 @@ internal class Flow {
         }
     }
     void StandDown(long now,string result,bool skip,Miss reason=Miss.Unclear){
+        bool report=awaiting;
         Missed(reason);
         if(result.Length>0)info(result);
+        if(report)ReportLatency(now,T.LastReason);
         if(skip)T.Skipped++;
         pending=null;this.result=null;closeTries=0;acted=false;blockSend=false;cardEnded=false;endedAt=0;verifyOpen="";started=0;submitted=0;changedOnHold=false;next=now+(cfg.Priority?30:200);
     }
@@ -221,7 +264,7 @@ internal class Flow {
         foreach(var k in d.Where(x=>now-x.Value>age).Select(x=>x.Key).ToArray())d.Remove(k);
         if(d.Count>4096)foreach(var k in d.OrderBy(x=>x.Value).Take(d.Count-3072).Select(x=>x.Key).ToArray())d.Remove(k);
     }
-    internal void End(){Missed(Miss.Stopped);Tried=false;pending=null;result=null;opening="";markers.Clear();rows.Clear();rechecked.Clear();used.Clear();recent.Clear();alerts.Clear();lastStamp.Clear();signatures.Clear();mutedLast.Clear();}
+    internal void End(){Missed(Miss.Stopped);Tried=false;pending=null;result=null;opening="";markers.Clear();previewSeen.Clear();cardSeen.Clear();rows.Clear();rechecked.Clear();used.Clear();recent.Clear();alerts.Clear();lastStamp.Clear();signatures.Clear();mutedLast.Clear();}
     static bool Yield(Surface p){return p.Permit!=null&&p.Permit.MainPriority&&p.Permit.YieldInput;}
     internal bool Handled(Preview r){return rows.ContainsKey(r.Stamp);}
     internal static bool Followable(Options cfg,Preview r){
@@ -230,7 +273,9 @@ internal class Flow {
         return (r.Type==Kind.Chain||r.Type==Kind.Draw)&&cfg.Play&&!cfg.Quiet;
     }
     List<Preview> TrackMarkers(List<Surface> pages,long now){
-        foreach(var key in markers.Where(k=>k.Value.Expired(now)||rows.ContainsKey(k.Value.Stamp)).Select(k=>k.Key).ToArray())markers.Remove(key);
+        foreach(var key in markers.Where(k=>k.Value.Expired(now)||rows.ContainsKey(k.Value.Stamp)).Select(k=>k.Key).ToArray()){
+            markers.Remove(key);previewSeen.Remove(key);
+        }
         var previews=new List<Preview>();
         foreach(var p in pages){
             if(p.Permit==null||!p.Permit.MainPriority){previews.AddRange(Rules.Previews(p));continue;}
@@ -240,10 +285,13 @@ internal class Flow {
                 if(r.Recalled)continue;
                 if(r.Row.Has("recent-contact-item--selected")||rows.ContainsKey(r.Stamp)||String.IsNullOrEmpty(r.Row.Runtime)||
                     Rules.Unsupported(r.Type)||r.Type==Kind.Chain||r.Type==Kind.Draw||r.Type==Kind.Secret&&!cfg.Words){
-                    markers.Remove(r.Key);continue;
+                    markers.Remove(r.Key);previewSeen.Remove(r.Key);continue;
                 }
                 if(markers.Count>=80&&!markers.ContainsKey(r.Key))continue;
                 var title=r.Row.All().First(n=>n.Role=="Text"&&n.Text.Length>0);
+                RecentMarker prior;
+                if(!markers.TryGetValue(r.Key,out prior)||prior.Stamp!=r.Stamp||prior.Runtime!=r.Row.Runtime||prior.Title!=title.Text)
+                    previewSeen[r.Key]=now;
                 markers[r.Key]=new RecentMarker{Seen=now,Tick=Environment.TickCount,Title=title.Text,Runtime=r.Row.Runtime,Stamp=r.Stamp,Muted=r.Muted,Type=r.Type};
             }
             // A covered preview may survive a short burst of typing. Never
@@ -273,13 +321,13 @@ internal class Flow {
         signatures=current;mutedLast=muted;
     }
     internal void Pause(long now){
-        Tried=false;
+        Tried=HoldSweep=false;
         if(Occupied) {
             if(pending!=null)StandDown(now,"QQ 已展开或窗口状态发生变化，已取消待处理操作。",result==null,Miss.Changed);
             opening="";waitForChat=0;
         }
         T.Windows=T.Rows=T.Muted=T.Buffered=0;
-        markers.Clear();signatures.Clear();mutedLast.Clear();
+        markers.Clear();previewSeen.Clear();cardSeen.Clear();signatures.Clear();mutedLast.Clear();
         T.Status="静默暂停 · 等待 QQ 收进系统托盘";
     }
     bool Run(Operation op,Surface p,Node n,Popup box,string extra){
@@ -303,7 +351,7 @@ internal class Flow {
             n.Has("chat-input-area") && n.All().Any(t=>t.Live&&t.Role=="Text"&&t.Text.Length>0&&t.Parents().Any(a=>a.Has("ck-editor__editable")))));
     }
     internal void Frame(List<Surface> pages,long now) {
-        Tried=false;
+        Tried=HoldSweep=false;
         if(cfg.Stopped())return;
         pages=pages.Where(p=>p.Silent==cfg.Quiet&&(!cfg.Protect||p.Permit!=null)).ToList();
         if(cfg.Quiet&&(pages.Count==0||pending!=null&&!pages.Any(p=>p.Pid==pending.Page.Pid&&p.H==pending.Page.H))){
@@ -318,6 +366,7 @@ internal class Flow {
           cfg.Quiet?(cfg.ObserveOnly?"托盘只观察 · 不点击，不切换会话":"托盘静默 · 展开 QQ 时自动暂停"):cfg.ObserveOnly?"只观察 · 不执行任何操作":"正在检查展开的聊天窗口";
         bool held=cfg.Priority&&cfg.Protect&&!cfg.ObserveOnly&&pages.Any(Yield);
         if(held){
+            RememberCards(pages.Where(p=>p.Chat).SelectMany(p=>Rules.Cards(p)).ToList(),now);
             T.Status=cfg.InputMode==2?"QQ 正在前台，暂缓主窗口操作":"正在使用 QQ，暂缓主窗口操作";
             // Do not consume a preview or spend an open/close retry while
             // held. Respect the startup baseline even when we start on hold.
@@ -329,17 +378,19 @@ internal class Flow {
             }
             if(!initial||!cfg.SkipFirst)return;
         }
-        if(pending!=null){Advance(pages,now);if(Tried||pending!=null||now<next)return;}
-        if(now<next||T.Windows==0)return;
+        if(pending!=null){Advance(pages,now);if(Tried||pending!=null)return;}
+        if(now<next||T.Windows==0){HoldSweep=cfg.Priority&&now<next;return;}
         if(cfg.Priority&&opening.Length>0&&!pages.Any(Reached)){
             T.Status="等待切换到红包会话";
             if(now>=waitForChat){
                 opening="";T.PreviewTimeout++;
+                HoldSweep=true;
                 Note("no-switch","未能核对目标会话，已取消本次切换。",now,5000);
             }
             return;
         }
         var cards=pages.Where(p=>p.Chat).SelectMany(p=>Rules.Cards(p)).OrderByDescending(c=>c.Box.R.Top).ToList();
+        RememberCards(cards,now);
         var previews=cached??(cfg.Follow?pages.SelectMany(p=>Rules.Previews(p)).ToList():new List<Preview>());
         if(cfg.Follow) {
             var seenRows=new HashSet<string>(previews.Select(x=>x.Key));
@@ -392,6 +443,13 @@ internal class Flow {
                 }
                 T.SkipChanged++;StandDown(now,c.Caption+" · 卡片已变化或不支持调用，未继续。",true);return;
             }
+            if(cfg.Priority){
+                viaPreview=opening.Length>0;
+                if(viaPreview)originAt=previewAt;
+                else if(!cardSeen.TryGetValue(c.Token,out originAt))originAt=now;
+                cardSeen.Remove(c.Token);
+                openedAt=Math.Max(viaPreview?sessionAt:originAt,Completed(now));claimAt=-1;
+            }
             T.Attempts++;awaiting=true;opening="";info(c.Caption+" · 已请求打开卡片，等待 QQ 返回。");return;
         }
         if(opening.Length>0){if(now<waitForChat){T.Status="等待会话加载红包卡片";return;}
@@ -409,8 +467,18 @@ internal class Flow {
             if(!Followable(cfg,r)){
                 rows[r.Stamp]=now;continue;
             }
-            long prior;if(recent.TryGetValue(r.Key,out prior)&&now-prior<(cfg.Priority?350:2400))continue;
             if(r.Row.Has("recent-contact-item--selected")){rows[r.Stamp]=now;continue;}
+            long prior;
+            if(recent.TryGetValue(r.Key,out prior)&&now-prior<(cfg.Priority?350:2400)){
+                // Do not scroll the pending row away during the first short
+                // cooldown. A permanently unavailable row cannot own the list.
+                if(cfg.Priority&&cfg.Sweep){
+                    string hold="hold/"+r.Stamp;long startedAt;
+                    if(!rechecked.TryGetValue(hold,out startedAt))rechecked[hold]=startedAt=prior;
+                    HoldSweep|=now-startedAt<350;
+                }
+                continue;
+            }
             if(r.Page.Elements.Any(Rules.IsClose))continue;
             if(cfg.ObserveOnly){rows[r.Stamp]=now;info((r.Muted?"免打扰会话":"会话")+"出现红包预览，未切换。");continue;}
             if(!cfg.Quiet&&Win.Active(r.Page.H)&&(Busy(r.Page)||Win.MouseBusy)){
@@ -418,9 +486,17 @@ internal class Flow {
                 Note("draft","输入框正在使用，已暂缓自动切换。",now,25000);continue;
             }
             if(!Run(Operation.Session,r.Page,r.Row,null,"")){
+                string attempt="session/"+r.Stamp;
+                if(beforeDispatch&&!rechecked.ContainsKey(attempt)){
+                    rechecked[attempt]=now;return;
+                }
                 recent[r.Key]=now;Note("norow","会话预览已变化或不可调用。",now,18000);return;
             }
             rows[r.Stamp]=now;recent[r.Key]=now;T.Visited++;
+            if(cfg.Priority){
+                if(!previewSeen.TryGetValue(r.Key,out previewAt))previewAt=now;
+                sessionAt=Completed(now);
+            }
             openingTopic=ChatGuard.Key(r.Row.All().First(x=>x.Role=="Text"&&x.Text.Length>0).Text);
             opening=r.Key;waitForChat=now+(cfg.Priority?1000:1800);next=cfg.Priority?now:now+130;
             info((r.Muted?"免打扰会话":"会话")+(r.Recalled?"的红包预览已被顶掉，已核对原会话并请求打开。":"出现红包预览，已请求打开。"));return;
@@ -514,6 +590,7 @@ internal class Flow {
             }else{Missed(dlg.Mobile?Miss.Phone:Miss.Ended);T.Skipped++;}
             result=dlg;nextClose=now;closeDeadline=now+2300;closeTries=0;
             info(dlg.State+"。");
+            ReportLatency(now,dlg.Claimed?"到账":T.LastReason);
             FinishResult(page,dlg,now);return;
         }
         if(cardEnded){
@@ -559,6 +636,7 @@ internal class Flow {
             StandDown(now,"界面已变化或操作被阻止，保留弹窗。",true,Miss.Changed);return;
         }
         acted=true;submitted=now;
+        if(cfg.Priority&&op==Operation.Open)claimAt=Math.Max(openedAt,Completed(now));
         info((op==Operation.Open?"已调用拆领按钮":op==Operation.Word?"已调用红包口令按钮":op==Operation.Drawing?"已尝试提交图案":"已尝试提交接龙")+"，等待结果。");
     }
 }

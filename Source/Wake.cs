@@ -52,6 +52,8 @@ internal sealed class WindowWake : IDisposable {
     Dictionary<IntPtr,int> wanted=new Dictionary<IntPtr,int>();
     Dictionary<IntPtr,int> active=new Dictionary<IntPtr,int>();
     int lastTick;
+    int version;
+    internal int Version {get{return Volatile.Read(ref version);}}
     volatile bool listening;
     internal bool Listening {get{return listening;}}
 
@@ -62,12 +64,17 @@ internal sealed class WindowWake : IDisposable {
         pump.SetApartmentState(ApartmentState.MTA);
         pump.Start();
     }
-    internal void Watch(IEnumerable<Surface> verified){
+    internal void Watch(IEnumerable<Surface> verified,IntPtr reloadingTray=default(IntPtr)){
         var next=new Dictionary<IntPtr,int>();
         foreach(var p in verified){
             if(p.Snapshot&&p.Permit!=null&&p.Permit.Target==p.H&&p.Permit.ProcessId==p.Pid&&
                p.Pid>0&&p.H!=IntPtr.Zero&&(p.Permit.MainPriority||p.Permit.Detached))next[p.H]=p.Pid;
         }
+        // Keep an existing notification subscription through a short empty
+        // virtual-list frame. This is not a new target or an action permit.
+        int pid;
+        if(reloadingTray!=IntPtr.Zero&&wanted.TryGetValue(reloadingTray,out pid)&&
+           Win.Owner(reloadingTray)==pid&&Win.TrayHidden(reloadingTray))next[reloadingTray]=pid;
         if(wanted.Count==next.Count&&wanted.All(x=>next.ContainsKey(x.Key)&&next[x.Key]==x.Value))return;
         lock(sync){
             if(disposed)return;
@@ -121,6 +128,7 @@ internal sealed class WindowWake : IDisposable {
         int pid;
         if(root==IntPtr.Zero||!active.TryGetValue(root,out pid)||Win.Owner(root)!=pid)return;
         lastTick=now;
+        Interlocked.Increment(ref version);
         try{changed.Set();}catch(ObjectDisposedException){}
     }
     internal bool Wait(int delay,int minimum){
